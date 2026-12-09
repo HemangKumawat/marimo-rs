@@ -1,10 +1,15 @@
-//! Live reactive [`NotebookSession`] coordinating the verified DAG, SQL engine, Python bridge,
-//! and reactive UI widgets.
+//! Live incremental reactive [`NotebookSession`] coordinating the verified DAG, persistent
+//! Python worker, native SQLite engine, and reactive UI widgets.
+//!
+//! Honors `proof/ReactiveDag.lean` Theorem 7 (`incremental_equiv_full_rerun`): editing a cell or
+//! mutating a UI widget scrubs ONLY the affected closure's prior globals and re-executes ONLY the
+//! affected downstream closure in deterministic topological order.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use marimo_core::{
-    Cell, CellGraph, DagSnapshot, MarimoError, Notebook, RuntimeMode, UiValue, analyze_python_cell,
+    Cell, CellGraph, CellStatus, DagSnapshot, MarimoError, Notebook, RuntimeMode, UiValue,
+    analyze_python_cell,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -84,7 +89,7 @@ pub struct CellOutput {
 pub struct SessionSnapshot {
     /// Notebook document (metadata + cells + static analysis).
     pub notebook: Notebook,
-    /// Verified reactive DAG snapshot (edges, topological order, cell statuses, mode).
+    /// Verified reactive DAG snapshot (edges, topological order, persistent cell statuses, mode).
     pub dag: DagSnapshot,
     /// Latest execution output per cell.
     pub outputs: BTreeMap<usize, CellOutput>,
@@ -94,7 +99,7 @@ pub struct SessionSnapshot {
     pub dag_error: Option<String>,
 }
 
-/// Stateful reactive notebook session.
+/// Stateful incremental reactive notebook session.
 #[derive(Debug)]
 pub struct NotebookSession {
     notebook: Notebook,
@@ -103,14 +108,27 @@ pub struct NotebookSession {
     sql: SqlEngine,
     python: PythonRunner,
     outputs: BTreeMap<usize, CellOutput>,
+    statuses: BTreeMap<usize, CellStatus>,
     ui_values: BTreeMap<String, UiValue>,
     mode: RuntimeMode,
+    has_initialized_worker: bool,
 }
 
 impl NotebookSession {
     /// Create a live reactive session for `notebook`.
     pub fn new(notebook: Notebook) -> Result<Self, RuntimeError> {
         let sql = SqlEngine::open_in_memory()?;
+        let mut statuses = BTreeMap::new();
+        for c in &notebook.cells {
+            statuses.insert(
+                c.id,
+                if c.disabled {
+                    CellStatus::Disabled
+                } else {
+                    CellStatus::Stale
+                },
+            );
+        }
         let mut session = Self {
             notebook,
             dag: None,
@@ -118,8 +136,10 @@ impl NotebookSession {
             sql,
             python: PythonRunner::new("python3"),
             outputs: BTreeMap::new(),
+            statuses,
             ui_values: BTreeMap::new(),
             mode: RuntimeMode::Autorun,
+            has_initialized_worker: false,
         };
         session.rebuild_dag();
         Ok(session)
@@ -135,11 +155,27 @@ impl NotebookSession {
         &self.sql
     }
 
+    /// Return current persisted execution status of `cell_id`.
+    pub fn status_of(&self, cell_id: usize) -> Option<CellStatus> {
+        self.statuses.get(&cell_id).copied()
+    }
+
     /// Switch runtime execution mode (`Autorun` vs `Lazy`).
     pub fn set_mode(&mut self, mode: RuntimeMode) {
         self.mode = mode;
         if let Some(ref mut dag) = self.dag {
             dag.set_mode(mode);
+        }
+    }
+
+    /// Interrupt and terminate the background Python worker cleanly (forces fresh init on next run).
+    pub fn interrupt(&mut self) {
+        self.python.kill_worker();
+        self.has_initialized_worker = false;
+        for c in &self.notebook.cells {
+            if !c.disabled {
+                self.statuses.insert(c.id, CellStatus::Stale);
+            }
         }
     }
 
@@ -155,9 +191,71 @@ impl NotebookSession {
                 self.dag_error = Some(err.to_string());
             }
         }
+        // Keep statuses map aligned with current cell IDs without wiping existing Fresh/Stale/Error state.
+        let valid_ids: BTreeSet<usize> = self.notebook.cells.iter().map(|c| c.id).collect();
+        self.statuses.retain(|id, _| valid_ids.contains(id));
+        for c in &self.notebook.cells {
+            if c.disabled {
+                self.statuses.insert(c.id, CellStatus::Disabled);
+            } else {
+                self.statuses.entry(c.id).or_insert(CellStatus::Stale);
+            }
+        }
     }
 
-    /// Execute the entire notebook in deterministic topological order.
+    fn parents_map(&self, ids: &[usize]) -> BTreeMap<usize, Vec<usize>> {
+        let mut map = BTreeMap::new();
+        if let Some(ref dag) = self.dag {
+            for &id in ids {
+                map.insert(id, dag.parents_of(id));
+            }
+        }
+        map
+    }
+
+    fn apply_results(&mut self, results: BTreeMap<usize, CellOutput>) {
+        for (cid, out) in results {
+            let status = if matches!(out.kind, OutputKind::Error(_)) {
+                CellStatus::Error
+            } else {
+                CellStatus::Fresh
+            };
+            self.statuses.insert(cid, status);
+            self.outputs.insert(cid, out);
+        }
+    }
+
+    fn execute_slice(
+        &mut self,
+        ordered_ids: &[usize],
+        extra_scrub: &BTreeSet<String>,
+    ) -> Result<Vec<usize>, RuntimeError> {
+        if ordered_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !self.has_initialized_worker {
+            self.run_all()?;
+            return Ok(ordered_ids.to_vec());
+        }
+
+        let mut scrub = extra_scrub.clone();
+        if let Some(ref dag) = self.dag {
+            for &id in ordered_ids {
+                for name in dag.defs_of(id) {
+                    scrub.insert(name);
+                }
+            }
+        }
+        self.python.scrub_globals(&scrub, ordered_ids)?;
+        let parents = self.parents_map(ordered_ids);
+        let results =
+            self.python
+                .execute_cells(&self.notebook, ordered_ids, &parents, &self.ui_values)?;
+        self.apply_results(results);
+        Ok(ordered_ids.to_vec())
+    }
+
+    /// Execute the entire notebook from scratch in deterministic topological order.
     pub fn run_all(&mut self) -> Result<&BTreeMap<usize, CellOutput>, RuntimeError> {
         let order: Vec<usize> = match &self.dag {
             Some(dag) => dag.topo_order().to_vec(),
@@ -169,19 +267,59 @@ impl NotebookSession {
                 ));
             }
         };
-        let results = self
-            .python
-            .execute_cells(&self.notebook, &order, &self.ui_values)?;
-        self.outputs = results;
+        self.python.reset_env()?;
+        let parents = self.parents_map(&order);
+        let results =
+            self.python
+                .execute_cells(&self.notebook, &order, &parents, &self.ui_values)?;
+        self.outputs.clear();
+        self.apply_results(results);
+        self.has_initialized_worker = true;
         Ok(&self.outputs)
     }
 
-    /// Update a cell's source code, re-analyze its static dependencies, and reactively recompute.
+    /// Execute all currently stale (or errored) cells and their downstream closure in topological order.
+    pub fn run_stale(&mut self) -> Result<Vec<usize>, RuntimeError> {
+        let stale_roots: Vec<usize> = self
+            .statuses
+            .iter()
+            .filter_map(|(&id, &st)| {
+                matches!(st, CellStatus::Stale | CellStatus::Error).then_some(id)
+            })
+            .collect();
+        if stale_roots.is_empty() {
+            return Ok(Vec::new());
+        }
+        let to_run = match &self.dag {
+            Some(dag) => dag.reactive_closure(&stale_roots)?,
+            None => {
+                return Err(RuntimeError::Execution(
+                    self.dag_error
+                        .clone()
+                        .unwrap_or_else(|| "invalid DAG".to_owned()),
+                ));
+            }
+        };
+        self.execute_slice(&to_run, &BTreeSet::new())
+    }
+
+    /// Update a cell's source code, re-analyze its AST dependencies, scrub stale globals &
+    /// stale widget overrides, and reactively recompute ONLY the affected closure.
     pub fn update_cell(
         &mut self,
         cell_id: usize,
         new_code: String,
     ) -> Result<Vec<usize>, RuntimeError> {
+        let prev_defs: BTreeSet<String> = self
+            .notebook
+            .cells
+            .iter()
+            .find(|c| c.id == cell_id)
+            .ok_or(MarimoError::UnknownCell(cell_id))?
+            .analysis
+            .defs
+            .clone();
+
         let cell = self
             .notebook
             .cells
@@ -190,44 +328,60 @@ impl NotebookSession {
             .ok_or(MarimoError::UnknownCell(cell_id))?;
         cell.code = new_code;
         cell.analysis = analyze_python_cell(&cell.code);
+        let new_defs = cell.analysis.defs.clone();
+
+        // Clear stale UI overrides for every symbol defined (formerly or newly) by this edited cell,
+        // so redefining `mo.ui.slider(1, 5)` never inherits a stale `7.0` override.
+        for sym in prev_defs.union(&new_defs) {
+            self.ui_values.remove(sym);
+        }
+
         self.rebuild_dag();
 
-        let to_run = match &mut self.dag {
-            Some(dag) => dag.notify_changed(&[cell_id])?,
-            None => return Ok(Vec::new()),
+        let Some(ref dag) = self.dag else {
+            self.statuses.insert(cell_id, CellStatus::Error);
+            return Ok(Vec::new());
         };
-
-        if self.mode == RuntimeMode::Autorun {
-            let full_order = self
-                .dag
-                .as_ref()
-                .map_or_else(Vec::new, |d| d.topo_order().to_vec());
-            let results =
-                self.python
-                    .execute_cells(&self.notebook, &full_order, &self.ui_values)?;
-            self.outputs = results;
+        if self.cell(cell_id).is_some_and(|c| c.disabled) {
+            return Ok(Vec::new());
         }
-        Ok(to_run)
+
+        let closure = dag.reactive_closure(&[cell_id])?;
+        if self.mode == RuntimeMode::Lazy {
+            for &id in &closure {
+                self.statuses.insert(id, CellStatus::Stale);
+            }
+            return Ok(Vec::new());
+        }
+
+        self.execute_slice(&closure, &prev_defs)
     }
 
-    /// Append a new cell to the notebook and reactively execute it.
+    /// Append a new cell to the notebook and incrementally execute only its reactive closure.
     pub fn add_cell(&mut self, code: String, hide_code: bool) -> Result<usize, RuntimeError> {
         let id = self.notebook.push_cell(code, hide_code);
+        self.statuses.insert(id, CellStatus::Stale);
         self.rebuild_dag();
-        if self.dag.is_some() && self.mode == RuntimeMode::Autorun {
-            let _ = self.run_all();
+        if let Some(ref dag) = self.dag {
+            let closure = dag.reactive_closure(&[id])?;
+            if self.mode == RuntimeMode::Autorun {
+                let _ = self.execute_slice(&closure, &BTreeSet::new());
+            } else {
+                for &cid in &closure {
+                    self.statuses.insert(cid, CellStatus::Stale);
+                }
+            }
         }
         Ok(id)
     }
 
     /// Delete a cell, scrub its globals (`proof/ReactiveDag.lean` theorem `delete_scrubs_all_defs`),
-    /// and re-run remaining cells so no hidden state survives.
+    /// and incrementally re-run only its former downstream dependents so unrelated cells stay untouched.
     pub fn delete_cell(&mut self, cell_id: usize) -> Result<Vec<String>, RuntimeError> {
-        let scrubbed = self
+        let (scrubbed, downstream) = self
             .dag
             .as_ref()
             .and_then(|d| d.deletion_impact(cell_id).ok())
-            .map(|(s, _)| s)
             .unwrap_or_default();
 
         let before = self.notebook.cells.len();
@@ -236,17 +390,37 @@ impl NotebookSession {
             return Err(MarimoError::UnknownCell(cell_id).into());
         }
         self.outputs.remove(&cell_id);
+        self.statuses.remove(&cell_id);
         for sym in &scrubbed {
             self.ui_values.remove(sym);
         }
+        let scrub_set: BTreeSet<String> = scrubbed.iter().cloned().collect();
+        let _ = self.python.scrub_globals(&scrub_set, &[cell_id]);
+
         self.rebuild_dag();
-        if self.dag.is_some() && self.mode == RuntimeMode::Autorun {
-            let _ = self.run_all();
+        if let Some(ref dag) = self.dag
+            && !downstream.is_empty()
+        {
+            let valid_down: Vec<usize> = downstream
+                .into_iter()
+                .filter(|id| self.cell(*id).is_some_and(|c| !c.disabled))
+                .collect();
+            if !valid_down.is_empty() {
+                let closure = dag.reactive_closure(&valid_down)?;
+                if self.mode == RuntimeMode::Autorun {
+                    let _ = self.execute_slice(&closure, &scrub_set);
+                } else {
+                    for &cid in &closure {
+                        self.statuses.insert(cid, CellStatus::Stale);
+                    }
+                }
+            }
         }
         Ok(scrubbed)
     }
 
-    /// Update a reactive UI element's value and re-execute all dependent cells.
+    /// Update a reactive UI element's value and incrementally re-execute ONLY its strict
+    /// downstream dependents (never re-running the widget's defining cell or unrelated cells).
     pub fn set_ui_value(
         &mut self,
         var_name: String,
@@ -257,19 +431,22 @@ impl NotebookSession {
             .as_ref()
             .map_or_else(Vec::new, |d| d.ui_triggered_cells(&var_name));
         self.ui_values.insert(var_name, value);
-        if self.dag.is_some() && self.mode == RuntimeMode::Autorun {
-            let _ = self.run_all()?;
-        } else if let Some(ref mut dag) = self.dag
-            && !triggered.is_empty()
-        {
-            let _ = dag.notify_changed(&triggered);
+
+        if self.dag.is_some() && !triggered.is_empty() {
+            if self.mode == RuntimeMode::Autorun {
+                self.execute_slice(&triggered, &BTreeSet::new())?;
+            } else {
+                for &cid in &triggered {
+                    self.statuses.insert(cid, CellStatus::Stale);
+                }
+            }
         }
         Ok(triggered)
     }
 
-    /// Return a full serializable [`SessionSnapshot`].
+    /// Return a full serializable [`SessionSnapshot`] preserving real cell statuses.
     pub fn snapshot(&self) -> SessionSnapshot {
-        let dag = self.dag.as_ref().map_or_else(
+        let mut dag = self.dag.as_ref().map_or_else(
             || DagSnapshot {
                 topo_order: self.notebook.cells.iter().map(|c| c.id).collect(),
                 edges: Vec::new(),
@@ -279,6 +456,7 @@ impl NotebookSession {
             },
             CellGraph::snapshot,
         );
+        dag.statuses.clone_from(&self.statuses);
         SessionSnapshot {
             notebook: self.notebook.clone(),
             dag,
@@ -300,15 +478,22 @@ mod tests {
     use marimo_core::parse_marimo_py;
 
     #[test]
-    fn reactive_slider_propagates_through_python_runtime() {
+    fn incremental_slider_coerces_int_and_skips_unrelated_cells() {
         let src = r#"
 import marimo
-app = marimo.App(app_title="Reactive Test")
+app = marimo.App(app_title="Incremental Test")
 
 @app.cell
 def _():
     import marimo as mo
     return (mo,)
+
+@app.cell
+def _():
+    side_runs = []
+    side_runs.append("ran")
+    unrelated_count = len(side_runs)
+    return (side_runs, unrelated_count)
 
 @app.cell
 def _(mo):
@@ -317,24 +502,115 @@ def _(mo):
 
 @app.cell
 def _(mo, n):
-    mo.md(f"Square is {int(n.value) ** 2}")
-    return
+    # Integer slider stays `int` so `range(n.value)` works without `int(...)`!
+    total = sum(range(n.value + 1))
+    mo.md(f"Sum 0..{n.value} = {total}")
+    return (total,)
 "#;
         let nb = parse_marimo_py(src).expect("parse");
         let mut session = NotebookSession::new(nb).expect("session");
         session.run_all().expect("run_all");
         assert_eq!(
-            session.outputs.get(&2).map(|o| &o.kind),
-            Some(&OutputKind::Markdown("Square is 9".to_owned()))
+            session.outputs.get(&3).map(|o| &o.kind),
+            Some(&OutputKind::Markdown("Sum 0..3 = 6".to_owned()))
         );
 
+        // Add a counter probe using a temp file to prove cell 1 is NEVER re-executed on slider move!
+        let tmp = std::env::temp_dir().join(format!("marimo_rs_inc_{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        let probe_code = format!(
+            "with open({:?}, 'a') as _f:\n    _f.write('x')\nprobe_ok = True",
+            tmp.to_string_lossy()
+        );
+        let probe_id = session.add_cell(probe_code, false).expect("add probe");
+        assert_eq!(std::fs::read_to_string(&tmp).expect("read").len(), 1);
+
+        // Moving slider `n` must re-run ONLY cell 3 — NEVER the probe cell!
         let triggered = session
-            .set_ui_value("n".to_owned(), UiValue::Number(7.0))
+            .set_ui_value("n".to_owned(), UiValue::Number(5.0))
             .expect("update ui");
-        assert_eq!(triggered, vec![2]);
+        assert_eq!(triggered, vec![3]);
+        assert!(!triggered.contains(&probe_id));
         assert_eq!(
-            session.outputs.get(&2).map(|o| &o.kind),
-            Some(&OutputKind::Markdown("Square is 49".to_owned()))
+            session.outputs.get(&3).map(|o| &o.kind),
+            Some(&OutputKind::Markdown("Sum 0..5 = 15".to_owned()))
+        );
+        assert_eq!(
+            std::fs::read_to_string(&tmp).expect("read").len(),
+            1,
+            "unrelated cell must NOT re-run when slider changes"
+        );
+        let _ = std::fs::remove_file(&tmp);
+
+        // Redefining widget `n` clears stale override `5.0` cleanly!
+        session
+            .update_cell(
+                2,
+                "n = mo.ui.slider(1, 4, value=2, label=\"Shrunk\")".to_owned(),
+            )
+            .expect("redefine slider");
+        assert_eq!(
+            session.outputs.get(&3).map(|o| &o.kind),
+            Some(&OutputKind::Markdown("Sum 0..2 = 3".to_owned()))
+        );
+    }
+
+    #[test]
+    fn sys_exit_and_upstream_failure_do_not_crash_worker_or_cascade_nameerror() {
+        let mut nb = Notebook::new("err");
+        let c0 = nb.push_cell("import sys\nsys.exit(1)\nx = 42", false);
+        let c1 = nb.push_cell("y = x + 1", false);
+        let c2 = nb.push_cell("z = 99\nz", false);
+        let mut session = NotebookSession::new(nb).expect("session");
+        session.run_all().expect("worker stays alive");
+        assert_eq!(session.status_of(c0), Some(CellStatus::Error));
+        assert_eq!(session.status_of(c1), Some(CellStatus::Error));
+        assert_eq!(session.status_of(c2), Some(CellStatus::Fresh));
+        if let Some(CellOutput {
+            kind: OutputKind::Error(msg),
+            ..
+        }) = session.outputs.get(&c1)
+        {
+            assert!(
+                msg.contains("Skipped: upstream"),
+                "expected skip message, got: {msg}"
+            );
+        } else {
+            panic!("expected downstream skip error on cell {c1}");
+        }
+    }
+
+    #[test]
+    fn lazy_mode_marks_stale_and_run_stale_executes() {
+        let mut nb = Notebook::new("lazy");
+        let c0 = nb.push_cell("a = 10", false);
+        let c1 = nb.push_cell("b = a * 3\nb", false);
+        let mut session = NotebookSession::new(nb).expect("session");
+        session.run_all().expect("run_all");
+        assert_eq!(
+            session.outputs.get(&c1).map(|o| &o.kind),
+            Some(&OutputKind::Text("30".to_owned()))
+        );
+
+        session.set_mode(RuntimeMode::Lazy);
+        let ran = session
+            .update_cell(c0, "a = 20".to_owned())
+            .expect("lazy edit");
+        assert_eq!(ran, Vec::<usize>::new());
+        assert_eq!(session.status_of(c0), Some(CellStatus::Stale));
+        assert_eq!(session.status_of(c1), Some(CellStatus::Stale));
+        // Still holds old output until explicit run_stale
+        assert_eq!(
+            session.outputs.get(&c1).map(|o| &o.kind),
+            Some(&OutputKind::Text("30".to_owned()))
+        );
+
+        let executed = session.run_stale().expect("run_stale");
+        assert_eq!(executed, vec![c0, c1]);
+        assert_eq!(session.status_of(c1), Some(CellStatus::Fresh));
+        assert_eq!(
+            session.outputs.get(&c1).map(|o| &o.kind),
+            Some(&OutputKind::Text("60".to_owned()))
         );
     }
 }

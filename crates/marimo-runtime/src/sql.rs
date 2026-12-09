@@ -83,6 +83,11 @@ impl SqlEngine {
 
     /// Execute a SQL query and return a structured [`TableOutput`].
     pub fn query(&self, sql: &str) -> Result<TableOutput, RuntimeError> {
+        self.query_params(sql, &[])
+    }
+
+    /// Execute a parameterized SQL query (`?` positional placeholders) safely without string interpolation.
+    pub fn query_params(&self, sql: &str, params: &[Value]) -> Result<TableOutput, RuntimeError> {
         let started = Instant::now();
         let trimmed = sql.trim();
         let is_read = trimmed.split_whitespace().next().is_some_and(|kw| {
@@ -92,10 +97,19 @@ impl SqlEngine {
                 || kw.eq_ignore_ascii_case("EXPLAIN")
         });
 
+        let sql_vals: Vec<rusqlite::types::Value> =
+            params.iter().map(|v| json_to_sql_value(Some(v))).collect();
+
         if !is_read {
-            self.conn
-                .execute_batch(trimmed)
-                .map_err(|e| RuntimeError::Sql(format!("sql exec failed: {e}")))?;
+            if sql_vals.is_empty() {
+                self.conn
+                    .execute_batch(trimmed)
+                    .map_err(|e| RuntimeError::Sql(format!("sql exec failed: {e}")))?;
+            } else {
+                self.conn
+                    .execute(trimmed, params_from_iter(sql_vals))
+                    .map_err(|e| RuntimeError::Sql(format!("sql exec failed: {e}")))?;
+            }
             return Ok(TableOutput {
                 columns: vec!["status".to_owned()],
                 rows: vec![vec![Value::String("ok".to_owned())]],
@@ -116,7 +130,7 @@ impl SqlEngine {
         let col_count = columns.len();
         let mut rows = Vec::new();
         let mut raw_rows = stmt
-            .query([])
+            .query(params_from_iter(sql_vals))
             .map_err(|e| RuntimeError::Sql(format!("sql query failed: {e}")))?;
 
         while let Some(row) = raw_rows

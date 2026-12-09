@@ -14,10 +14,13 @@ pub mod parser;
 pub mod ui;
 
 pub use convert::convert_ipynb;
-pub use dag::{CellGraph, CellStatus, DagEdge, DagSnapshot, RuntimeMode};
+pub use dag::{
+    CellGraph, CellStatus, DagEdge, DagSnapshot, RuntimeMode, verify_cycle_certificate,
+    verify_topo_certificate,
+};
 pub use embed::{SpatialGrid, project_to_2d};
 pub use error::{MarimoError, Result};
-pub use format::to_marimo_py;
+pub use format::{to_marimo_py, to_marimo_py_checked};
 pub use parser::{Cell, CellAnalysis, Notebook, UiDecl, analyze_python_cell, parse_marimo_py};
 pub use ui::{
     BrushRect, EmbeddingEdge, EmbeddingPoint, EmbeddingScatterState, EmbeddingSelection,

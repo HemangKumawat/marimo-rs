@@ -1,7 +1,15 @@
-//! Pure-Rust parser and static lexical scope analyzer for `marimo`-compatible `.py` notebooks.
+//! Pure-Rust Python 3.12+ AST parser and lexical scope analyzer for `marimo`-compatible `.py` notebooks.
+//!
+//! Uses `rustpython-parser` for real Python syntax parsing (multiline expressions, comprehensions,
+//! lambdas, f-strings, match patterns, decorators, `with ... as`, `except ... as`, walrus `:=`,
+//! class scopes, `global`/`nonlocal`, and multiline `return (...)` stripping).
 
 use std::collections::{BTreeSet, HashSet};
 
+use rustpython_parser::Parse as _;
+use rustpython_parser::ast::{
+    self, Arg, Arguments, Comprehension, ExceptHandler, Expr, ExprContext, Pattern, Ranged, Stmt,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{MarimoError, Result};
@@ -23,7 +31,7 @@ pub struct Cell {
     pub analysis: CellAnalysis,
 }
 
-/// Static dataflow analysis extracted from a cell's source code without executing Python.
+/// Static dataflow analysis extracted from a cell's AST without executing Python.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CellAnalysis {
     /// Global variables defined by this cell (excluding `_`-prefixed cell-local variables).
@@ -38,6 +46,9 @@ pub struct CellAnalysis {
     pub has_sql: bool,
     /// Whether the cell contains a `mo.md(...)` markdown output.
     pub has_markdown: bool,
+    /// Syntax error diagnostic if the cell body failed Python AST parsing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub syntax_error: Option<String>,
 }
 
 /// A statically detected `mo.ui.<kind>(...)` declaration bound to a global variable.
@@ -54,14 +65,21 @@ pub struct UiDecl {
 /// A parsed reactive notebook document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Notebook {
-    /// Optional notebook title / app width configuration.
+    /// Optional notebook title (`app_title=...`).
     pub title: String,
+    /// Verbatim raw argument text inside `marimo.App(...)` if preserved from source.
+    #[serde(default)]
+    pub app_args: String,
     /// Optional PEP 723 script metadata header lines (`# /// script ... # ///`).
     pub script_metadata: Vec<String>,
     /// Generator version string (`__generated_with`).
     pub generated_with: String,
     /// Ordered list of cells as stored on disk (execution order is determined solely by DAG).
     pub cells: Vec<Cell>,
+    /// Unmodeled top-level chunks (`with app.setup:`, `@app.function`, helper defs, etc.).
+    /// Non-empty prevents silent destructive overwrite on `Save`.
+    #[serde(default)]
+    pub unmodeled_chunks: Vec<String>,
 }
 
 impl Notebook {
@@ -69,13 +87,20 @@ impl Notebook {
     pub fn new(title: impl Into<String>) -> Self {
         Self {
             title: title.into(),
+            app_args: String::new(),
             script_metadata: Vec::new(),
             generated_with: format!("marimo-rs {}", env!("CARGO_PKG_VERSION")),
             cells: Vec::new(),
+            unmodeled_chunks: Vec::new(),
         }
     }
 
-    /// Add a cell from raw code, computing its static dataflow analysis immediately.
+    /// True if the parsed notebook contained top-level constructs not modeled as `@app.cell`.
+    pub fn has_unmodeled_chunks(&self) -> bool {
+        !self.unmodeled_chunks.is_empty()
+    }
+
+    /// Add a cell from raw code, computing its static AST dataflow analysis immediately.
     pub fn push_cell(&mut self, code: impl Into<String>, hide_code: bool) -> usize {
         let id = self.cells.iter().map(|c| c.id).max().map_or(0, |m| m + 1);
         let code = code.into();
@@ -92,117 +117,119 @@ impl Notebook {
     }
 }
 
-/// Parse a `marimo`-style `.py` notebook file into a structured [`Notebook`].
-///
-/// Supports `@app.cell`, `@app.cell(hide_code=True, disabled=False)`, named or anonymous `def`,
-/// PEP 723 `# /// script` headers, and falls back gracefully if a plain Python script is passed
-/// (wrapping it as a single cell when no `@app.cell` decorators are present).
+/// Parse a `marimo`-style `.py` notebook file into a structured [`Notebook`] using a real
+/// Python 3.12+ AST parser.
 pub fn parse_marimo_py(source: &str) -> Result<Notebook> {
-    let lines: Vec<&str> = source.lines().collect();
     let mut script_metadata = Vec::new();
     let mut in_script_meta = false;
-    let mut generated_with = format!("marimo-rs {}", env!("CARGO_PKG_VERSION"));
-    let mut title = String::new();
-
-    for line in &lines {
+    for line in source.lines() {
         let trimmed = line.trim();
         if trimmed == "# /// script" {
             in_script_meta = true;
-            script_metadata.push((*line).to_owned());
+            script_metadata.push(line.to_owned());
             continue;
         }
         if in_script_meta {
-            script_metadata.push((*line).to_owned());
+            script_metadata.push(line.to_owned());
             if trimmed == "# ///" {
                 in_script_meta = false;
             }
-            continue;
-        }
-        if let Some(rest) = trimmed.strip_prefix("__generated_with")
-            && let Some((_, rhs)) = rest.split_once('=')
-        {
-            rhs.trim()
-                .trim_matches(['"', '\''])
-                .clone_into(&mut generated_with);
-        }
-        if trimmed.starts_with("app = marimo.App(")
-            && let Some(idx) = trimmed.find("app_title=")
-        {
-            let after = &trimmed[idx + "app_title=".len()..];
-            if let Some(q) = after.chars().next()
-                && (q == '"' || q == '\'')
-                && let Some(end) = after[1..].find(q)
-            {
-                after[1..=end].clone_into(&mut title);
-            }
         }
     }
 
+    let suite = ast::Suite::parse(source, "<notebook>").map_err(|err| {
+        let offset = usize::from(err.offset);
+        let line = source
+            .get(..offset.min(source.len()))
+            .map_or(1, |prefix| prefix.lines().count().max(1));
+        MarimoError::Parse {
+            line,
+            message: err.error.to_string(),
+        }
+    })?;
+
+    let mut generated_with = format!("marimo-rs {}", env!("CARGO_PKG_VERSION"));
+    let mut title = String::new();
+    let mut app_args = String::new();
+    let mut saw_marimo_app = false;
     let mut cells = Vec::new();
-    let mut i = 0;
-    while i < lines.len() {
-        let trimmed = lines[i].trim();
-        if trimmed.starts_with("@app.cell") {
-            let hide_code = trimmed.contains("hide_code=True");
-            let disabled = trimmed.contains("disabled=True");
-            i += 1;
-            while i < lines.len() && lines[i].trim().is_empty() {
-                i += 1;
+    let mut unmodeled_chunks = Vec::new();
+
+    for stmt in &suite {
+        match stmt {
+            Stmt::Import(imp) if imp.names.len() == 1 && imp.names[0].name.as_str() == "marimo" => {
+                // Standard boilerplate `import marimo`
             }
-            if i >= lines.len() || !lines[i].trim_start().starts_with("def ") {
-                return Err(MarimoError::Parse {
-                    line: i + 1,
-                    message: "expected `def` immediately after `@app.cell`".to_owned(),
+            Stmt::Assign(assign)
+                if assign.targets.len() == 1 && is_name(&assign.targets[0], "__generated_with") =>
+            {
+                if let Some(s) = extract_str_const(&assign.value) {
+                    generated_with = s;
+                }
+            }
+            Stmt::Assign(assign)
+                if assign.targets.len() == 1
+                    && is_name(&assign.targets[0], "app")
+                    && is_marimo_app_call(&assign.value) =>
+            {
+                saw_marimo_app = true;
+                if let Expr::Call(call) = assign.value.as_ref() {
+                    let call_src = slice_range(source, call.range);
+                    if let Some(open) = call_src.find('(')
+                        && let Some(close) = call_src.rfind(')')
+                        && close > open
+                    {
+                        call_src[open + 1..close].trim().clone_into(&mut app_args);
+                    }
+                    for kw in &call.keywords {
+                        if kw.arg.as_deref() == Some("app_title")
+                            && let Some(s) = extract_str_const(&kw.value)
+                        {
+                            title = s;
+                        }
+                    }
+                }
+            }
+            Stmt::FunctionDef(fdef) if has_app_cell_decorator(&fdef.decorator_list) => {
+                let (hide_code, disabled) = parse_cell_decorator_flags(&fdef.decorator_list);
+                let cleaned = extract_cell_body(source, &fdef.body);
+                let analysis = analyze_python_cell(&cleaned);
+                cells.push(Cell {
+                    id: cells.len(),
+                    name: fdef.name.to_string(),
+                    code: cleaned,
+                    hide_code,
+                    disabled,
+                    analysis,
                 });
             }
-            let def_line = lines[i].trim_start();
-            let name = def_line
-                .strip_prefix("def ")
-                .and_then(|s| s.split('(').next())
-                .unwrap_or("_")
-                .trim()
-                .to_owned();
-
-            // Skip multi-line `def` signatures until `:`
-            while i < lines.len() && !lines[i].trim_end().ends_with(':') {
-                i += 1;
+            Stmt::AsyncFunctionDef(fdef) if has_app_cell_decorator(&fdef.decorator_list) => {
+                let (hide_code, disabled) = parse_cell_decorator_flags(&fdef.decorator_list);
+                let cleaned = extract_cell_body(source, &fdef.body);
+                let analysis = analyze_python_cell(&cleaned);
+                cells.push(Cell {
+                    id: cells.len(),
+                    name: fdef.name.to_string(),
+                    code: cleaned,
+                    hide_code,
+                    disabled,
+                    analysis,
+                });
             }
-            i += 1; // move to first body line
-
-            let mut body_raw = Vec::new();
-            while i < lines.len() {
-                let raw = lines[i];
-                let t = raw.trim();
-                let is_top_level = !raw.starts_with(' ') && !raw.starts_with('\t') && !t.is_empty();
-                if is_top_level {
-                    break;
+            Stmt::If(if_stmt) if is_main_app_run(if_stmt) => {
+                // Standard boilerplate `if __name__ == "__main__": app.run()`
+            }
+            other => {
+                let chunk = slice_range(source, other.range()).trim();
+                if !chunk.is_empty() {
+                    unmodeled_chunks.push(chunk.to_owned());
                 }
-                body_raw.push(raw);
-                i += 1;
             }
-
-            // Trim trailing blank lines
-            while body_raw.last().is_some_and(|l| l.trim().is_empty()) {
-                body_raw.pop();
-            }
-
-            let dedented = dedent_lines(&body_raw);
-            let cleaned = strip_marimo_return(&dedented);
-            let analysis = analyze_python_cell(&cleaned);
-            cells.push(Cell {
-                id: cells.len(),
-                name,
-                code: cleaned,
-                hide_code,
-                disabled,
-                analysis,
-            });
-        } else {
-            i += 1;
         }
     }
 
-    if cells.is_empty() && !source.trim().is_empty() && !source.contains("marimo.App") {
+    if cells.is_empty() && !saw_marimo_app && !source.trim().is_empty() {
+        // Plain Python script fallback: treat the entire file as cell 0.
         let cleaned = source.trim().to_owned();
         let analysis = analyze_python_cell(&cleaned);
         cells.push(Cell {
@@ -213,17 +240,139 @@ pub fn parse_marimo_py(source: &str) -> Result<Notebook> {
             disabled: false,
             analysis,
         });
+        unmodeled_chunks.clear();
     }
 
     Ok(Notebook {
         title,
+        app_args,
         script_metadata,
         generated_with,
         cells,
+        unmodeled_chunks,
     })
 }
 
-fn dedent_lines(lines: &[&str]) -> String {
+fn slice_range(source: &str, range: rustpython_parser::text_size::TextRange) -> &str {
+    let start = usize::from(range.start()).min(source.len());
+    let end = usize::from(range.end()).min(source.len());
+    if start <= end {
+        &source[start..end]
+    } else {
+        ""
+    }
+}
+
+fn is_name(expr: &Expr, expected: &str) -> bool {
+    matches!(expr, Expr::Name(n) if n.id.as_str() == expected)
+}
+
+fn extract_str_const(expr: &Expr) -> Option<String> {
+    if let Expr::Constant(c) = expr
+        && let ast::Constant::Str(ref s) = c.value
+    {
+        return Some(s.clone());
+    }
+    None
+}
+
+fn is_marimo_app_call(expr: &Expr) -> bool {
+    if let Expr::Call(call) = expr {
+        return match call.func.as_ref() {
+            Expr::Attribute(attr) => attr.attr.as_str() == "App" && is_name(&attr.value, "marimo"),
+            Expr::Name(n) => n.id.as_str() == "App",
+            _ => false,
+        };
+    }
+    false
+}
+
+fn is_app_cell_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Attribute(attr) => attr.attr.as_str() == "cell" && is_name(&attr.value, "app"),
+        Expr::Call(call) => is_app_cell_expr(&call.func),
+        _ => false,
+    }
+}
+
+fn has_app_cell_decorator(decorators: &[Expr]) -> bool {
+    decorators.iter().any(is_app_cell_expr)
+}
+
+fn parse_cell_decorator_flags(decorators: &[Expr]) -> (bool, bool) {
+    let mut hide_code = false;
+    let mut disabled = false;
+    for dec in decorators {
+        if let Expr::Call(call) = dec
+            && is_app_cell_expr(&call.func)
+        {
+            for kw in &call.keywords {
+                let is_true = matches!(
+                    &kw.value,
+                    Expr::Constant(c) if matches!(c.value, ast::Constant::Bool(true))
+                );
+                match kw.arg.as_deref() {
+                    Some("hide_code") => hide_code = is_true,
+                    Some("disabled") => disabled = is_true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    (hide_code, disabled)
+}
+
+fn is_main_app_run(if_stmt: &ast::StmtIf) -> bool {
+    let is_name_main = matches!(
+        if_stmt.test.as_ref(),
+        Expr::Compare(cmp)
+            if is_name(&cmp.left, "__name__")
+                && cmp.comparators.len() == 1
+                && extract_str_const(&cmp.comparators[0]).as_deref() == Some("__main__")
+    );
+    if !is_name_main || if_stmt.body.len() != 1 || !if_stmt.orelse.is_empty() {
+        return false;
+    }
+    matches!(
+        &if_stmt.body[0],
+        Stmt::Expr(e)
+            if matches!(
+                e.value.as_ref(),
+                Expr::Call(call)
+                    if matches!(
+                        call.func.as_ref(),
+                        Expr::Attribute(attr)
+                            if attr.attr.as_str() == "run" && is_name(&attr.value, "app")
+                    )
+            )
+    )
+}
+
+/// Extract the dedented cell body from a `@app.cell` function AST, cleanly omitting a trailing
+/// top-level `return ...` (including multi-line Black-formatted `return (\n ... \n)` tuples).
+fn extract_cell_body(source: &str, body: &[Stmt]) -> String {
+    let effective = match body.last() {
+        Some(Stmt::Return(_)) => &body[..body.len() - 1],
+        _ => body,
+    };
+    if effective.is_empty() {
+        return String::new();
+    }
+    if effective.len() == 1 && matches!(effective[0], Stmt::Pass(_)) {
+        return String::new();
+    }
+
+    let first_start = usize::from(effective[0].range().start()).min(source.len());
+    let last_end = usize::from(effective[effective.len() - 1].range().end()).min(source.len());
+    // Walk back to the start of the first statement's line so leading indentation is preserved
+    // uniformly across every line before dedenting.
+    let line_start = source[..first_start].rfind('\n').map_or(0, |pos| pos + 1);
+    let raw_slice = &source[line_start..last_end];
+    dedent_lines(raw_slice)
+}
+
+fn dedent_lines(raw: &str) -> String {
+    let lines: Vec<&str> = raw.lines().collect();
     let min_indent = lines
         .iter()
         .filter(|l| !l.trim().is_empty())
@@ -241,688 +390,1233 @@ fn dedent_lines(lines: &[&str]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+        .trim_end()
+        .to_owned()
 }
 
-/// Remove marimo's trailing cell `return (a, b,)` / `return a,` tuple statement if present.
-fn strip_marimo_return(code: &str) -> String {
-    let mut lines: Vec<&str> = code.lines().collect();
-    while lines.last().is_some_and(|l| l.trim().is_empty()) {
-        lines.pop();
-    }
-    if let Some(last) = lines.last() {
-        let t = last.trim();
-        let is_top_level_return = !last.starts_with(' ')
-            && !last.starts_with('\t')
-            && (t == "return" || t.starts_with("return ") || t.starts_with("return("));
-        if is_top_level_return {
-            lines.pop();
-            while lines.last().is_some_and(|l| l.trim().is_empty()) {
-                lines.pop();
-            }
-        }
-    }
-    lines.join("\n")
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ScopeKind {
+    #[default]
+    Module,
+    Function,
+    Class,
+    Comprehension,
 }
 
-/// Analyze a single Python cell body statically to extract global definitions, free references,
-/// imports, `mo.ui.*` bindings, and SQL/markdown flags.
-///
-/// Honors marimo's scoping contract:
-/// - Names starting with `_` are cell-local (neither exported as defs nor treated as global refs).
-/// - Nested `def` / `class` locals and parameters stay local.
-/// - Python keywords and builtins are never recorded as external refs.
-/// - F-string `{expr}` interpolations are scanned for references.
-pub fn analyze_python_cell(code: &str) -> CellAnalysis {
-    let mut defs = BTreeSet::new();
-    let mut local_defs = HashSet::new();
-    let mut imports = BTreeSet::new();
-    let mut ui_decls = Vec::new();
-    let mut all_reads = BTreeSet::new();
-    let mut has_sql = false;
-    let mut has_markdown = false;
+#[derive(Debug, Default)]
+struct Scope {
+    kind: ScopeKind,
+    locals: HashSet<String>,
+    globals: HashSet<String>,
+    nonlocals: HashSet<String>,
+}
 
-    let lines: Vec<&str> = code.lines().collect();
-    let mut i = 0;
-    let mut in_multiline_quote: Option<&str> = None;
+struct ScopeAnalyzer<'a> {
+    source: &'a str,
+    scopes: Vec<Scope>,
+    defs: BTreeSet<String>,
+    refs: BTreeSet<String>,
+    imports: BTreeSet<String>,
+    ui_decls: Vec<UiDecl>,
+    has_sql: bool,
+    has_markdown: bool,
+}
 
-    while i < lines.len() {
-        let raw = lines[i];
-        let indent = raw.len() - raw.trim_start_matches([' ', '\t']).len();
+impl<'a> ScopeAnalyzer<'a> {
+    fn new(source: &'a str) -> Self {
+        Self {
+            source,
+            scopes: vec![Scope {
+                kind: ScopeKind::Module,
+                ..Scope::default()
+            }],
+            defs: BTreeSet::new(),
+            refs: BTreeSet::new(),
+            imports: BTreeSet::new(),
+            ui_decls: Vec::new(),
+            has_sql: false,
+            has_markdown: false,
+        }
+    }
 
-        // Track triple-quoted multi-line strings (including f-strings)
-        if let Some(delim) = in_multiline_quote {
-            scan_fstring_exprs(raw, &mut all_reads);
-            if raw.contains(delim) {
-                in_multiline_quote = None;
+    fn current_kind(&self) -> ScopeKind {
+        self.scopes.last().map_or(ScopeKind::Module, |s| s.kind)
+    }
+
+    /// Record a binding (`Store` / `Del` / `def` / `class` / `import` / `as` / pattern bind).
+    fn bind(&mut self, name: &str) {
+        if name.is_empty() || name == "*" {
+            return;
+        }
+        let is_explicit_global = self.scopes.last().is_some_and(|s| s.globals.contains(name));
+        let is_explicit_nonlocal = self
+            .scopes
+            .last()
+            .is_some_and(|s| s.nonlocals.contains(name));
+
+        if is_explicit_nonlocal {
+            return;
+        }
+        if self.current_kind() == ScopeKind::Module || is_explicit_global {
+            if let Some(m) = self.scopes.first_mut() {
+                m.locals.insert(name.to_owned());
             }
-            i += 1;
-            continue;
+            if !name.starts_with('_') {
+                self.defs.insert(name.to_owned());
+            }
+        } else if let Some(s) = self.scopes.last_mut() {
+            s.locals.insert(name.to_owned());
         }
+    }
 
-        let stripped = strip_line_comment(raw);
-        let trimmed = stripped.trim();
-
-        // Check if this line opens an unclosed triple-quoted string
-        if let Some(delim) = opens_unclosed_triple_quote(trimmed) {
-            in_multiline_quote = Some(delim);
+    /// PEP 572: `:=` walrus target inside a comprehension binds in the nearest enclosing
+    /// non-comprehension scope (function or module).
+    fn bind_walrus(&mut self, name: &str) {
+        if name.is_empty() {
+            return;
         }
-
-        if trimmed.is_empty() {
-            i += 1;
-            continue;
-        }
-
-        if trimmed.contains("mo.sql(") {
-            has_sql = true;
-        }
-        if trimmed.contains("mo.md(") {
-            has_markdown = true;
-        }
-
-        // Top-level definitions (indent == 0)
-        if indent == 0 {
-            if let Some(rest) = trimmed.strip_prefix("import ") {
-                for part in rest.split(',') {
-                    let p = part.trim();
-                    if let Some((orig, alias)) = p.split_once(" as ") {
-                        let a = alias.trim();
-                        if is_ident(a) {
-                            record_def(a, &mut defs, &mut local_defs);
-                            imports.insert(orig.trim().to_owned());
+        for idx in (0..self.scopes.len()).rev() {
+            match self.scopes[idx].kind {
+                ScopeKind::Comprehension => {}
+                ScopeKind::Module => {
+                    self.scopes[idx].locals.insert(name.to_owned());
+                    if !name.starts_with('_') {
+                        self.defs.insert(name.to_owned());
+                    }
+                    return;
+                }
+                ScopeKind::Function | ScopeKind::Class => {
+                    if self.scopes[idx].globals.contains(name) {
+                        if let Some(m) = self.scopes.first_mut() {
+                            m.locals.insert(name.to_owned());
                         }
-                    } else if let Some(root) = p.split('.').next()
-                        && is_ident(root)
+                        if !name.starts_with('_') {
+                            self.defs.insert(name.to_owned());
+                        }
+                    } else if !self.scopes[idx].nonlocals.contains(name) {
+                        self.scopes[idx].locals.insert(name.to_owned());
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Resolve a `Load` of `name` using Python's LEGB rules (skipping enclosing `Class` scopes
+    /// when resolving from inside nested functions/comprehensions).
+    fn record_load(&mut self, name: &str) {
+        if name.is_empty() || name.starts_with('_') {
+            return;
+        }
+        let top = self.scopes.len().saturating_sub(1);
+        for idx in (0..self.scopes.len()).rev() {
+            let scope = &self.scopes[idx];
+            if idx < top && scope.kind == ScopeKind::Class {
+                // Python methods do NOT lexically see enclosing class body attributes.
+                continue;
+            }
+            if scope.globals.contains(name) {
+                // Explicitly references module scope.
+                let in_mod = self.scopes.first().is_some_and(|m| m.locals.contains(name));
+                if !in_mod {
+                    self.refs.insert(name.to_owned());
+                }
+                return;
+            }
+            if scope.locals.contains(name) {
+                return;
+            }
+        }
+        // Unresolved free variable: record as external ref.
+        // We intentionally do NOT strip Python builtins here — `dag.rs` drops any ref with no
+        // defining cell in `def_owners`, so shadowing builtins like `filter = ...` creates a
+        // real reactive edge!
+        self.refs.insert(name.to_owned());
+    }
+
+    fn visit_suite(&mut self, stmts: &[Stmt]) {
+        for stmt in stmts {
+            self.visit_stmt(stmt);
+        }
+    }
+
+    fn visit_stmt(&mut self, stmt: &Stmt) {
+        match stmt {
+            Stmt::FunctionDef(f) => {
+                for dec in &f.decorator_list {
+                    self.visit_expr(dec);
+                }
+                self.visit_arg_defaults_and_annotations(&f.args);
+                if let Some(ret) = &f.returns {
+                    self.visit_expr(ret);
+                }
+                self.bind(f.name.as_str());
+                self.visit_function_body(&f.args, &f.body);
+            }
+            Stmt::AsyncFunctionDef(f) => {
+                for dec in &f.decorator_list {
+                    self.visit_expr(dec);
+                }
+                self.visit_arg_defaults_and_annotations(&f.args);
+                if let Some(ret) = &f.returns {
+                    self.visit_expr(ret);
+                }
+                self.bind(f.name.as_str());
+                self.visit_function_body(&f.args, &f.body);
+            }
+            Stmt::ClassDef(c) => {
+                for dec in &c.decorator_list {
+                    self.visit_expr(dec);
+                }
+                for base in &c.bases {
+                    self.visit_expr(base);
+                }
+                for kw in &c.keywords {
+                    self.visit_expr(&kw.value);
+                }
+                self.bind(c.name.as_str());
+                self.scopes.push(Scope {
+                    kind: ScopeKind::Class,
+                    ..Scope::default()
+                });
+                self.visit_suite(&c.body);
+                self.scopes.pop();
+            }
+            Stmt::Return(r) => {
+                if let Some(val) = &r.value {
+                    self.visit_expr(val);
+                }
+            }
+            Stmt::Delete(d) => {
+                for target in &d.targets {
+                    self.visit_target(target);
+                }
+            }
+            Stmt::Assign(a) => {
+                self.visit_expr(&a.value);
+                // Detect `var = mo.ui.<kind>(...)` at module scope
+                if self.current_kind() == ScopeKind::Module
+                    && a.targets.len() == 1
+                    && let Expr::Name(n) = &a.targets[0]
+                    && !n.id.as_str().starts_with('_')
+                {
+                    self.maybe_record_ui_decl(n.id.as_str(), &a.value);
+                }
+                for target in &a.targets {
+                    self.visit_target(target);
+                }
+            }
+            Stmt::AugAssign(a) => {
+                // `x += y` reads BOTH `x` and `y`, then binds `x`.
+                self.visit_aug_target_reads(&a.target);
+                self.visit_expr(&a.value);
+                self.visit_target(&a.target);
+            }
+            Stmt::AnnAssign(a) => {
+                self.visit_expr(&a.annotation);
+                if let Some(val) = &a.value {
+                    self.visit_expr(val);
+                    if self.current_kind() == ScopeKind::Module
+                        && let Expr::Name(n) = a.target.as_ref()
+                        && !n.id.as_str().starts_with('_')
                     {
-                        record_def(root, &mut defs, &mut local_defs);
-                        imports.insert(p.to_owned());
+                        self.maybe_record_ui_decl(n.id.as_str(), val);
+                    }
+                    self.visit_target(&a.target);
+                } else {
+                    // Bare annotation `x: int` at class/local scope or module scope
+                    self.visit_target(&a.target);
+                }
+            }
+            Stmt::TypeAlias(ta) => {
+                self.visit_expr(&ta.value);
+                self.visit_target(&ta.name);
+            }
+            Stmt::For(f) => {
+                self.visit_expr(&f.iter);
+                self.visit_target(&f.target);
+                self.visit_suite(&f.body);
+                self.visit_suite(&f.orelse);
+            }
+            Stmt::AsyncFor(f) => {
+                self.visit_expr(&f.iter);
+                self.visit_target(&f.target);
+                self.visit_suite(&f.body);
+                self.visit_suite(&f.orelse);
+            }
+            Stmt::While(w) => {
+                self.visit_expr(&w.test);
+                self.visit_suite(&w.body);
+                self.visit_suite(&w.orelse);
+            }
+            Stmt::If(i) => {
+                self.visit_expr(&i.test);
+                self.visit_suite(&i.body);
+                self.visit_suite(&i.orelse);
+            }
+            Stmt::With(w) => {
+                for item in &w.items {
+                    self.visit_expr(&item.context_expr);
+                    if let Some(opt) = &item.optional_vars {
+                        self.visit_target(opt);
                     }
                 }
-                i += 1;
-                continue;
+                self.visit_suite(&w.body);
             }
-            if let Some(rest) = trimmed.strip_prefix("from ")
-                && let Some((module, imp)) = rest.split_once(" import ")
-            {
-                let clean_imp = imp.trim().trim_matches(['(', ')']);
-                for part in clean_imp.split(',') {
-                    let p = part.trim();
-                    if p.is_empty() || p == "*" {
+            Stmt::AsyncWith(w) => {
+                for item in &w.items {
+                    self.visit_expr(&item.context_expr);
+                    if let Some(opt) = &item.optional_vars {
+                        self.visit_target(opt);
+                    }
+                }
+                self.visit_suite(&w.body);
+            }
+            Stmt::Match(m) => {
+                self.visit_expr(&m.subject);
+                for case in &m.cases {
+                    self.visit_pattern(&case.pattern);
+                    if let Some(g) = &case.guard {
+                        self.visit_expr(g);
+                    }
+                    self.visit_suite(&case.body);
+                }
+            }
+            Stmt::Raise(r) => {
+                if let Some(exc) = &r.exc {
+                    self.visit_expr(exc);
+                }
+                if let Some(cause) = &r.cause {
+                    self.visit_expr(cause);
+                }
+            }
+            Stmt::Try(t) => {
+                self.visit_suite(&t.body);
+                for handler in &t.handlers {
+                    self.visit_except_handler(handler);
+                }
+                self.visit_suite(&t.orelse);
+                self.visit_suite(&t.finalbody);
+            }
+            Stmt::TryStar(t) => {
+                self.visit_suite(&t.body);
+                for handler in &t.handlers {
+                    self.visit_except_handler(handler);
+                }
+                self.visit_suite(&t.orelse);
+                self.visit_suite(&t.finalbody);
+            }
+            Stmt::Assert(a) => {
+                self.visit_expr(&a.test);
+                if let Some(msg) = &a.msg {
+                    self.visit_expr(msg);
+                }
+            }
+            Stmt::Import(imp) => {
+                let at_module = self.current_kind() == ScopeKind::Module;
+                for alias in &imp.names {
+                    let bound = alias.asname.as_deref().unwrap_or_else(|| {
+                        alias
+                            .name
+                            .as_str()
+                            .split('.')
+                            .next()
+                            .unwrap_or(alias.name.as_str())
+                    });
+                    self.bind(bound);
+                    if at_module && !bound.starts_with('_') {
+                        self.imports.insert(bound.to_owned());
+                    }
+                }
+            }
+            Stmt::ImportFrom(imp) => {
+                let at_module = self.current_kind() == ScopeKind::Module;
+                for alias in &imp.names {
+                    if alias.name.as_str() == "*" {
                         continue;
                     }
-                    let bound = p.split_once(" as ").map_or(p, |(_, a)| a).trim();
-                    if is_ident(bound) {
-                        record_def(bound, &mut defs, &mut local_defs);
-                        imports.insert(format!("{}.{p}", module.trim()));
+                    let bound = alias.asname.as_deref().unwrap_or(alias.name.as_str());
+                    self.bind(bound);
+                    if at_module && !bound.starts_with('_') {
+                        self.imports.insert(bound.to_owned());
                     }
                 }
-                i += 1;
-                continue;
             }
-            if let Some(rest) = trimmed
-                .strip_prefix("def ")
-                .or_else(|| trimmed.strip_prefix("async def "))
-            {
-                if let Some(fname) = rest.split('(').next().map(str::trim)
-                    && is_ident(fname)
+            Stmt::Global(g) => {
+                if let Some(s) = self.scopes.last_mut() {
+                    for name in &g.names {
+                        s.globals.insert(name.to_string());
+                    }
+                }
+            }
+            Stmt::Nonlocal(nl) => {
+                if let Some(s) = self.scopes.last_mut() {
+                    for name in &nl.names {
+                        s.nonlocals.insert(name.to_string());
+                    }
+                }
+            }
+            Stmt::Expr(e) => self.visit_expr(&e.value),
+            Stmt::Pass(_) | Stmt::Break(_) | Stmt::Continue(_) => {}
+        }
+    }
+
+    fn visit_except_handler(&mut self, handler: &ExceptHandler) {
+        let ExceptHandler::ExceptHandler(h) = handler;
+        if let Some(ty) = &h.type_ {
+            self.visit_expr(ty);
+        }
+        if let Some(name) = &h.name {
+            self.bind(name.as_str());
+        }
+        self.visit_suite(&h.body);
+    }
+
+    fn visit_arg_defaults_and_annotations(&mut self, args: &Arguments) {
+        for a in args
+            .posonlyargs
+            .iter()
+            .chain(args.args.iter())
+            .chain(args.kwonlyargs.iter())
+        {
+            if let Some(ann) = &a.def.annotation {
+                self.visit_expr(ann);
+            }
+            if let Some(def) = &a.default {
+                self.visit_expr(def);
+            }
+        }
+        if let Some(va) = &args.vararg
+            && let Some(ann) = &va.annotation
+        {
+            self.visit_expr(ann);
+        }
+        if let Some(ka) = &args.kwarg
+            && let Some(ann) = &ka.annotation
+        {
+            self.visit_expr(ann);
+        }
+    }
+
+    fn visit_function_body(&mut self, args: &Arguments, body: &[Stmt]) {
+        let mut scope = Scope {
+            kind: ScopeKind::Function,
+            ..Scope::default()
+        };
+        collect_arg_names(args, &mut scope.locals);
+        // Python locals are function-wide: pre-collect all local bindings in `body` before visiting.
+        collect_function_bindings(body, &mut scope);
+        self.scopes.push(scope);
+        self.visit_suite(body);
+        self.scopes.pop();
+    }
+
+    fn visit_aug_target_reads(&mut self, target: &Expr) {
+        match target {
+            Expr::Name(n) => self.record_load(n.id.as_str()),
+            Expr::Attribute(a) => self.visit_expr(&a.value),
+            Expr::Subscript(s) => {
+                self.visit_expr(&s.value);
+                self.visit_expr(&s.slice);
+            }
+            _ => {}
+        }
+    }
+
+    /// Visit an assignment/for/with/del target: binds `Name` targets, and records `Load`s inside
+    /// `obj[key] = val` or `obj.attr = val` (so `cfg[key] = val` records BOTH `cfg` and `key`!).
+    fn visit_target(&mut self, target: &Expr) {
+        match target {
+            Expr::Name(n) => self.bind(n.id.as_str()),
+            Expr::Tuple(t) => {
+                for elt in &t.elts {
+                    self.visit_target(elt);
+                }
+            }
+            Expr::List(l) => {
+                for elt in &l.elts {
+                    self.visit_target(elt);
+                }
+            }
+            Expr::Starred(s) => self.visit_target(&s.value),
+            Expr::Attribute(a) => self.visit_expr(&a.value),
+            Expr::Subscript(s) => {
+                self.visit_expr(&s.value);
+                self.visit_expr(&s.slice);
+            }
+            _ => self.visit_expr(target),
+        }
+    }
+
+    fn visit_pattern(&mut self, pat: &Pattern) {
+        match pat {
+            Pattern::MatchValue(v) => self.visit_expr(&v.value),
+            Pattern::MatchSingleton(_) => {}
+            Pattern::MatchSequence(s) => {
+                for p in &s.patterns {
+                    self.visit_pattern(p);
+                }
+            }
+            Pattern::MatchMapping(m) => {
+                for k in &m.keys {
+                    self.visit_expr(k);
+                }
+                for p in &m.patterns {
+                    self.visit_pattern(p);
+                }
+                if let Some(rest) = &m.rest {
+                    self.bind(rest.as_str());
+                }
+            }
+            Pattern::MatchClass(c) => {
+                self.visit_expr(&c.cls);
+                for p in &c.patterns {
+                    self.visit_pattern(p);
+                }
+                for p in &c.kwd_patterns {
+                    self.visit_pattern(p);
+                }
+            }
+            Pattern::MatchStar(s) => {
+                if let Some(name) = &s.name {
+                    self.bind(name.as_str());
+                }
+            }
+            Pattern::MatchAs(a) => {
+                if let Some(p) = &a.pattern {
+                    self.visit_pattern(p);
+                }
+                if let Some(name) = &a.name {
+                    self.bind(name.as_str());
+                }
+            }
+            Pattern::MatchOr(o) => {
+                for p in &o.patterns {
+                    self.visit_pattern(p);
+                }
+            }
+        }
+    }
+
+    fn visit_comprehensions(
+        &mut self,
+        generators: &[Comprehension],
+        visit_body: impl FnOnce(&mut Self),
+    ) {
+        // First generator's `iter` is evaluated in the ENCLOSING scope (exact Python rule).
+        if let Some(first) = generators.first() {
+            self.visit_expr(&first.iter);
+        }
+        self.scopes.push(Scope {
+            kind: ScopeKind::Comprehension,
+            ..Scope::default()
+        });
+        for (idx, comp) in generators.iter().enumerate() {
+            if idx > 0 {
+                self.visit_expr(&comp.iter);
+            }
+            self.visit_target(&comp.target);
+            for cond in &comp.ifs {
+                self.visit_expr(cond);
+            }
+        }
+        visit_body(self);
+        self.scopes.pop();
+    }
+
+    fn visit_expr(&mut self, expr: &Expr) {
+        match expr {
+            Expr::BoolOp(b) => {
+                for v in &b.values {
+                    self.visit_expr(v);
+                }
+            }
+            Expr::NamedExpr(n) => {
+                self.visit_expr(&n.value);
+                if let Expr::Name(target) = n.target.as_ref() {
+                    self.bind_walrus(target.id.as_str());
+                }
+            }
+            Expr::BinOp(b) => {
+                self.visit_expr(&b.left);
+                self.visit_expr(&b.right);
+            }
+            Expr::UnaryOp(u) => self.visit_expr(&u.operand),
+            Expr::Lambda(l) => {
+                self.visit_arg_defaults_and_annotations(&l.args);
+                let mut scope = Scope {
+                    kind: ScopeKind::Function,
+                    ..Scope::default()
+                };
+                collect_arg_names(&l.args, &mut scope.locals);
+                self.scopes.push(scope);
+                self.visit_expr(&l.body);
+                self.scopes.pop();
+            }
+            Expr::IfExp(i) => {
+                self.visit_expr(&i.test);
+                self.visit_expr(&i.body);
+                self.visit_expr(&i.orelse);
+            }
+            Expr::Dict(d) => {
+                for k in d.keys.iter().flatten() {
+                    self.visit_expr(k);
+                }
+                for v in &d.values {
+                    self.visit_expr(v);
+                }
+            }
+            Expr::Set(s) => {
+                for e in &s.elts {
+                    self.visit_expr(e);
+                }
+            }
+            Expr::ListComp(c) => {
+                self.visit_comprehensions(&c.generators, |this| this.visit_expr(&c.elt));
+            }
+            Expr::SetComp(c) => {
+                self.visit_comprehensions(&c.generators, |this| this.visit_expr(&c.elt));
+            }
+            Expr::DictComp(c) => {
+                self.visit_comprehensions(&c.generators, |this| {
+                    this.visit_expr(&c.key);
+                    this.visit_expr(&c.value);
+                });
+            }
+            Expr::GeneratorExp(c) => {
+                self.visit_comprehensions(&c.generators, |this| this.visit_expr(&c.elt));
+            }
+            Expr::Await(a) => self.visit_expr(&a.value),
+            Expr::Yield(y) => {
+                if let Some(v) = &y.value {
+                    self.visit_expr(v);
+                }
+            }
+            Expr::YieldFrom(y) => self.visit_expr(&y.value),
+            Expr::Compare(c) => {
+                self.visit_expr(&c.left);
+                for comp in &c.comparators {
+                    self.visit_expr(comp);
+                }
+            }
+            Expr::Call(c) => {
+                if let Expr::Attribute(attr) = c.func.as_ref()
+                    && is_name(&attr.value, "mo")
                 {
-                    record_def(fname, &mut defs, &mut local_defs);
-                }
-                // Collect function parameter names as local to this def block
-                let mut fn_locals = extract_def_params(rest);
-                let mut j = i + 1;
-                while j < lines.len() {
-                    let bl = lines[j];
-                    let bt = strip_line_comment(bl);
-                    let btrim = bt.trim();
-                    let bindent = bl.len() - bl.trim_start_matches([' ', '\t']).len();
-                    if !btrim.is_empty() && bindent == 0 {
-                        break;
-                    }
-                    collect_local_targets(btrim, &mut fn_locals);
-                    for tok in extract_code_identifiers(btrim) {
-                        if !fn_locals.contains(&tok) {
-                            all_reads.insert(tok);
-                        }
-                    }
-                    j += 1;
-                }
-                i = j;
-                continue;
-            }
-            if let Some(rest) = trimmed.strip_prefix("class ") {
-                if let Some(cname) = rest.split(['(', ':']).next().map(str::trim)
-                    && is_ident(cname)
-                {
-                    record_def(cname, &mut defs, &mut local_defs);
-                }
-                if let Some(paren_start) = rest.find('(')
-                    && let Some(paren_end) = rest.rfind(')')
-                {
-                    for tok in extract_code_identifiers(&rest[paren_start + 1..paren_end]) {
-                        all_reads.insert(tok);
+                    if attr.attr.as_str() == "sql" {
+                        self.has_sql = true;
+                    } else if attr.attr.as_str() == "md" {
+                        self.has_markdown = true;
                     }
                 }
-                i += 1;
-                continue;
+                self.visit_expr(&c.func);
+                for a in &c.args {
+                    self.visit_expr(a);
+                }
+                for kw in &c.keywords {
+                    self.visit_expr(&kw.value);
+                }
             }
-            if let Some(rest) = trimmed.strip_prefix("for ")
-                && let Some((lhs, rhs)) = rest.split_once(" in ")
-            {
-                for target in extract_target_idents(lhs) {
-                    record_def(&target, &mut defs, &mut local_defs);
+            Expr::FormattedValue(fv) => {
+                self.visit_expr(&fv.value);
+                if let Some(spec) = &fv.format_spec {
+                    self.visit_expr(spec);
                 }
-                for tok in extract_code_identifiers(rhs) {
-                    all_reads.insert(tok);
-                }
-                i += 1;
-                continue;
             }
-            if let Some((lhs, rhs)) = split_top_level_assign(trimmed) {
-                let targets = extract_target_idents(lhs);
-                if targets.len() == 1
-                    && let Some(ui) = detect_ui_decl(&targets[0], rhs)
-                {
-                    ui_decls.push(ui);
+            Expr::JoinedStr(js) => {
+                for v in &js.values {
+                    self.visit_expr(v);
                 }
-                for target in targets {
-                    record_def(&target, &mut defs, &mut local_defs);
-                }
-                for tok in extract_code_identifiers(rhs) {
-                    all_reads.insert(tok);
-                }
-                i += 1;
-                continue;
             }
-        } else {
-            // Indented block inside top-level if/for/with: scan assignments & reads
-            if let Some((lhs, rhs)) = split_top_level_assign(trimmed) {
-                for target in extract_target_idents(lhs) {
-                    record_def(&target, &mut defs, &mut local_defs);
-                }
-                for tok in extract_code_identifiers(rhs) {
-                    all_reads.insert(tok);
-                }
-                i += 1;
-                continue;
+            Expr::Constant(_) => {}
+            Expr::Attribute(a) => self.visit_expr(&a.value),
+            Expr::Subscript(s) => {
+                self.visit_expr(&s.value);
+                self.visit_expr(&s.slice);
             }
-        }
-
-        // General expression line
-        for tok in extract_code_identifiers(trimmed) {
-            all_reads.insert(tok);
-        }
-        i += 1;
-    }
-
-    let refs: BTreeSet<String> = all_reads
-        .into_iter()
-        .filter(|name| {
-            !name.starts_with('_')
-                && !defs.contains(name)
-                && !local_defs.contains(name)
-                && !is_python_keyword_or_builtin(name)
-        })
-        .collect();
-
-    CellAnalysis {
-        defs,
-        refs,
-        imports,
-        ui_decls,
-        has_sql,
-        has_markdown,
-    }
-}
-
-fn record_def(name: &str, defs: &mut BTreeSet<String>, locals: &mut HashSet<String>) {
-    if name.starts_with('_') {
-        locals.insert(name.to_owned());
-    } else if !is_python_keyword_or_builtin(name) {
-        defs.insert(name.to_owned());
-    }
-}
-
-fn detect_ui_decl(var_name: &str, rhs: &str) -> Option<UiDecl> {
-    let trimmed = rhs.trim();
-    let idx = trimmed.find("mo.ui.")?;
-    let after = &trimmed[idx + "mo.ui.".len()..];
-    let paren = after.find('(')?;
-    let kind = after[..paren].trim();
-    if !is_ident(kind) {
-        return None;
-    }
-    let rest = &after[paren + 1..];
-    let end = rest.rfind(')').unwrap_or(rest.len());
-    Some(UiDecl {
-        var_name: var_name.to_owned(),
-        kind: kind.to_owned(),
-        raw_args: rest[..end].trim().to_owned(),
-    })
-}
-
-fn opens_unclosed_triple_quote(line: &str) -> Option<&'static str> {
-    for delim in ["\"\"\"", "'''"] {
-        let count = line.matches(delim).count();
-        if count % 2 == 1 {
-            return Some(delim);
-        }
-    }
-    None
-}
-
-fn strip_line_comment(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    for ch in line.chars() {
-        if escaped {
-            out.push(ch);
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' && (in_single || in_double) {
-            out.push(ch);
-            escaped = true;
-            continue;
-        }
-        if ch == '\'' && !in_double {
-            in_single = !in_single;
-            out.push(ch);
-            continue;
-        }
-        if ch == '"' && !in_single {
-            in_double = !in_double;
-            out.push(ch);
-            continue;
-        }
-        if ch == '#' && !in_single && !in_double {
-            break;
-        }
-        out.push(ch);
-    }
-    out
-}
-
-/// Split a single assignment statement `lhs = rhs` or `lhs: Type = rhs` at depth 0,
-/// ignoring `==`, `!=`, `<=`, `>=`, and `:=`.
-fn split_top_level_assign(line: &str) -> Option<(&str, &str)> {
-    let bytes = line.as_bytes();
-    let mut depth: i32 = 0;
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\\' && (in_single || in_double) {
-            i += 2;
-            continue;
-        }
-        if b == b'\'' && !in_double {
-            in_single = !in_single;
-        } else if b == b'"' && !in_single {
-            in_double = !in_double;
-        } else if !in_single && !in_double {
-            match b {
-                b'(' | b'[' | b'{' => depth += 1,
-                b')' | b']' | b'}' => depth -= 1,
-                b'=' if depth == 0 => {
-                    let prev = if i > 0 { bytes[i - 1] } else { 0 };
-                    let next = if i + 1 < bytes.len() { bytes[i + 1] } else { 0 };
-                    if matches!(prev, b'=' | b'!' | b'<' | b'>' | b':') || next == b'=' {
-                        i += 1;
-                        continue;
-                    }
-                    // Strip augmented op (+=, -=, *=, /=) -> not a pure new def on LHS
-                    if matches!(prev, b'+' | b'-' | b'*' | b'/' | b'%' | b'|' | b'&' | b'^') {
-                        return None;
-                    }
-                    let lhs = line[..i].trim();
-                    let rhs = line[i + 1..].trim();
-                    let lhs_no_type = lhs.split_once(':').map_or(lhs, |(l, _)| l.trim());
-                    return Some((lhs_no_type, rhs));
+            Expr::Starred(s) => self.visit_expr(&s.value),
+            Expr::Name(n) => {
+                if matches!(n.ctx, ExprContext::Load) {
+                    self.record_load(n.id.as_str());
+                } else {
+                    self.bind(n.id.as_str());
                 }
-                _ => {}
+            }
+            Expr::List(l) => {
+                for e in &l.elts {
+                    self.visit_expr(e);
+                }
+            }
+            Expr::Tuple(t) => {
+                for e in &t.elts {
+                    self.visit_expr(e);
+                }
+            }
+            Expr::Slice(s) => {
+                if let Some(lo) = &s.lower {
+                    self.visit_expr(lo);
+                }
+                if let Some(hi) = &s.upper {
+                    self.visit_expr(hi);
+                }
+                if let Some(st) = &s.step {
+                    self.visit_expr(st);
+                }
             }
         }
-        i += 1;
     }
-    None
-}
 
-fn extract_target_idents(lhs: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for part in lhs.split(',') {
-        let p = part.trim().trim_matches(['(', ')', '[', ']', '*']);
-        if is_ident(p) {
-            out.push(p.to_owned());
-        }
-    }
-    out
-}
-
-fn extract_def_params(rest: &str) -> HashSet<String> {
-    let mut locals = HashSet::new();
-    if let Some(start) = rest.find('(')
-        && let Some(end) = rest.rfind(')')
-    {
-        for param in rest[start + 1..end].split(',') {
-            let clean = param
-                .split([':', '='])
-                .next()
+    fn maybe_record_ui_decl(&mut self, var_name: &str, value: &Expr) {
+        if let Expr::Call(call) = value
+            && let Expr::Attribute(outer) = call.func.as_ref()
+            && let Expr::Attribute(inner) = outer.value.as_ref()
+            && is_name(&inner.value, "mo")
+            && inner.attr.as_str() == "ui"
+        {
+            let call_src = slice_range(self.source, call.range);
+            let raw_args = call_src
+                .find('(')
+                .and_then(|o| {
+                    call_src
+                        .rfind(')')
+                        .filter(|&c| c > o)
+                        .map(|c| &call_src[o + 1..c])
+                })
                 .unwrap_or("")
                 .trim()
-                .trim_start_matches('*');
-            if is_ident(clean) {
-                locals.insert(clean.to_owned());
-            }
+                .to_owned();
+            self.ui_decls.push(UiDecl {
+                var_name: var_name.to_owned(),
+                kind: outer.attr.to_string(),
+                raw_args,
+            });
         }
     }
-    locals
 }
 
-fn collect_local_targets(line: &str, locals: &mut HashSet<String>) {
-    if let Some((lhs, _)) = split_top_level_assign(line) {
-        for t in extract_target_idents(lhs) {
-            locals.insert(t);
-        }
-    }
-    if let Some(rest) = line.strip_prefix("for ")
-        && let Some((lhs, _)) = rest.split_once(" in ")
+fn collect_arg_names(args: &Arguments, locals: &mut HashSet<String>) {
+    for a in args
+        .posonlyargs
+        .iter()
+        .chain(args.args.iter())
+        .chain(args.kwonlyargs.iter())
     {
-        for t in extract_target_idents(lhs) {
-            locals.insert(t);
+        locals.insert(a.def.arg.to_string());
+    }
+    if let Some(va) = &args.vararg {
+        collect_single_arg(va, locals);
+    }
+    if let Some(ka) = &args.kwarg {
+        collect_single_arg(ka, locals);
+    }
+}
+
+fn collect_single_arg(a: &Arg, locals: &mut HashSet<String>) {
+    locals.insert(a.arg.to_string());
+}
+
+/// Pre-scan a function body (without descending into nested `def`/`class`/`lambda`) for
+/// `global`, `nonlocal`, and locally bound names so forward references within a function body
+/// follow Python's exact function-wide lexical scoping rules.
+fn collect_function_bindings(stmts: &[Stmt], scope: &mut Scope) {
+    let mut raw_binds = HashSet::new();
+    for stmt in stmts {
+        scan_stmt_bindings(stmt, scope, &mut raw_binds);
+    }
+    for name in raw_binds {
+        if !scope.globals.contains(&name) && !scope.nonlocals.contains(&name) {
+            scope.locals.insert(name);
         }
     }
 }
 
-/// Extract non-attribute, non-keyword-arg identifier references from a Python code fragment,
-/// including identifiers inside f-string `{...}` interpolations.
-fn extract_code_identifiers(code: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let chars: Vec<char> = code.chars().collect();
-    let n = chars.len();
-    let mut i = 0;
-
-    // Collect comprehension loop variables so `[x for x in xs]` doesn't treat `x` as free ref.
-    let mut comp_locals = HashSet::new();
-    if code.contains(" for ") && code.contains(" in ") {
-        for seg in code.split(" for ").skip(1) {
-            if let Some((lhs, _)) = seg.split_once(" in ") {
-                for t in extract_target_idents(lhs) {
-                    comp_locals.insert(t);
+fn scan_stmt_bindings(stmt: &Stmt, scope: &mut Scope, out: &mut HashSet<String>) {
+    match stmt {
+        Stmt::Global(g) => {
+            for n in &g.names {
+                scope.globals.insert(n.to_string());
+            }
+        }
+        Stmt::Nonlocal(nl) => {
+            for n in &nl.names {
+                scope.nonlocals.insert(n.to_string());
+            }
+        }
+        Stmt::FunctionDef(f) => {
+            out.insert(f.name.to_string());
+        }
+        Stmt::AsyncFunctionDef(f) => {
+            out.insert(f.name.to_string());
+        }
+        Stmt::ClassDef(c) => {
+            out.insert(c.name.to_string());
+        }
+        Stmt::Assign(a) => {
+            for t in &a.targets {
+                scan_target_names(t, out);
+            }
+            scan_expr_walrus(&a.value, out);
+        }
+        Stmt::AugAssign(a) => {
+            scan_target_names(&a.target, out);
+            scan_expr_walrus(&a.value, out);
+        }
+        Stmt::AnnAssign(a) => {
+            scan_target_names(&a.target, out);
+            if let Some(v) = &a.value {
+                scan_expr_walrus(v, out);
+            }
+        }
+        Stmt::Delete(d) => {
+            for t in &d.targets {
+                scan_target_names(t, out);
+            }
+        }
+        Stmt::For(f) => {
+            scan_target_names(&f.target, out);
+            for s in f.body.iter().chain(f.orelse.iter()) {
+                scan_stmt_bindings(s, scope, out);
+            }
+        }
+        Stmt::AsyncFor(f) => {
+            scan_target_names(&f.target, out);
+            for s in f.body.iter().chain(f.orelse.iter()) {
+                scan_stmt_bindings(s, scope, out);
+            }
+        }
+        Stmt::While(w) => {
+            scan_expr_walrus(&w.test, out);
+            for s in w.body.iter().chain(w.orelse.iter()) {
+                scan_stmt_bindings(s, scope, out);
+            }
+        }
+        Stmt::If(i) => {
+            scan_expr_walrus(&i.test, out);
+            for s in i.body.iter().chain(i.orelse.iter()) {
+                scan_stmt_bindings(s, scope, out);
+            }
+        }
+        Stmt::With(w) => {
+            for item in &w.items {
+                if let Some(v) = &item.optional_vars {
+                    scan_target_names(v, out);
+                }
+            }
+            for s in &w.body {
+                scan_stmt_bindings(s, scope, out);
+            }
+        }
+        Stmt::AsyncWith(w) => {
+            for item in &w.items {
+                if let Some(v) = &item.optional_vars {
+                    scan_target_names(v, out);
+                }
+            }
+            for s in &w.body {
+                scan_stmt_bindings(s, scope, out);
+            }
+        }
+        Stmt::Try(t) => {
+            for s in t
+                .body
+                .iter()
+                .chain(t.orelse.iter())
+                .chain(t.finalbody.iter())
+            {
+                scan_stmt_bindings(s, scope, out);
+            }
+            for ExceptHandler::ExceptHandler(h) in &t.handlers {
+                if let Some(name) = &h.name {
+                    out.insert(name.to_string());
+                }
+                for s in &h.body {
+                    scan_stmt_bindings(s, scope, out);
                 }
             }
         }
-    }
-
-    while i < n {
-        let ch = chars[i];
-        // Handle string literals (with f-string expression extraction)
-        if ch == '\'' || ch == '"' {
-            let is_fstring = i > 0
-                && matches!(chars[i - 1], 'f' | 'F')
-                && (i == 1 || !is_ident_cont(chars[i - 2]));
-            let quote = ch;
-            let triple = i + 2 < n && chars[i + 1] == quote && chars[i + 2] == quote;
-            i += if triple { 3 } else { 1 };
-            let start = i;
-            while i < n {
-                if chars[i] == '\\' {
-                    i += 2;
-                    continue;
-                }
-                if triple {
-                    if i + 2 < n
-                        && chars[i] == quote
-                        && chars[i + 1] == quote
-                        && chars[i + 2] == quote
-                    {
-                        break;
-                    }
-                } else if chars[i] == quote {
-                    break;
-                }
-                i += 1;
+        Stmt::TryStar(t) => {
+            for s in t
+                .body
+                .iter()
+                .chain(t.orelse.iter())
+                .chain(t.finalbody.iter())
+            {
+                scan_stmt_bindings(s, scope, out);
             }
-            if is_fstring {
-                let inner: String = chars[start..i.min(n)].iter().collect();
-                let mut freads = BTreeSet::new();
-                scan_fstring_exprs(&inner, &mut freads);
-                out.extend(freads);
+            for ExceptHandler::ExceptHandler(h) in &t.handlers {
+                if let Some(name) = &h.name {
+                    out.insert(name.to_string());
+                }
+                for s in &h.body {
+                    scan_stmt_bindings(s, scope, out);
+                }
             }
-            i += if triple { 3 } else { 1 };
-            continue;
         }
-
-        if is_ident_start(ch) {
-            let start = i;
-            while i < n && is_ident_cont(chars[i]) {
-                i += 1;
-            }
-            let prev_non_ws = (0..start)
-                .rev()
-                .find(|&k| !chars[k].is_whitespace())
-                .map(|k| chars[k]);
-            let next_non_ws = (i..n)
-                .find(|&k| !chars[k].is_whitespace())
-                .map(|k| chars[k]);
-            let next_after = (i..n)
-                .find(|&k| !chars[k].is_whitespace())
-                .and_then(|k| chars.get(k + 1).copied());
-
-            // Skip attribute access `.attr` and keyword argument names `kw=val`
-            let is_attr = prev_non_ws == Some('.');
-            let is_kwarg = next_non_ws == Some('=') && next_after != Some('=');
-            // Skip string prefixes `f"`, `r"`, `b"`
-            let is_str_prefix = (i - start <= 2)
-                && matches!(chars.get(i).copied(), Some('\'' | '"'))
-                && chars[start..i]
-                    .iter()
-                    .all(|c| matches!(c, 'f' | 'F' | 'r' | 'R' | 'b' | 'B' | 'u' | 'U'));
-
-            if !is_attr && !is_kwarg && !is_str_prefix {
-                let ident: String = chars[start..i].iter().collect();
-                if !comp_locals.contains(&ident) {
-                    out.push(ident);
+        Stmt::Match(m) => {
+            for case in &m.cases {
+                scan_pattern_names(&case.pattern, out);
+                for s in &case.body {
+                    scan_stmt_bindings(s, scope, out);
                 }
             }
-            continue;
         }
-        i += 1;
-    }
-    out
-}
-
-fn scan_fstring_exprs(text: &str, reads: &mut BTreeSet<String>) {
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'{' {
-            if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-                i += 2;
-                continue;
+        Stmt::Import(imp) => {
+            for alias in &imp.names {
+                let bound = alias.asname.as_deref().unwrap_or_else(|| {
+                    alias
+                        .name
+                        .as_str()
+                        .split('.')
+                        .next()
+                        .unwrap_or(alias.name.as_str())
+                });
+                out.insert(bound.to_owned());
             }
-            let start = i + 1;
-            let mut depth = 1usize;
-            i += 1;
-            while i < bytes.len() && depth > 0 {
-                if bytes[i] == b'{' {
-                    depth += 1;
-                } else if bytes[i] == b'}' {
-                    depth -= 1;
-                }
-                i += 1;
-            }
-            if depth == 0 && start < i - 1 {
-                let expr = &text[start..i - 1];
-                let expr_clean = expr.split(':').next().unwrap_or(expr);
-                for tok in extract_code_identifiers(expr_clean) {
-                    reads.insert(tok);
-                }
-            }
-        } else {
-            i += 1;
         }
+        Stmt::ImportFrom(imp) => {
+            for alias in &imp.names {
+                if alias.name.as_str() != "*" {
+                    let bound = alias.asname.as_deref().unwrap_or(alias.name.as_str());
+                    out.insert(bound.to_owned());
+                }
+            }
+        }
+        Stmt::Expr(e) => scan_expr_walrus(&e.value, out),
+        Stmt::Return(r) => {
+            if let Some(v) = &r.value {
+                scan_expr_walrus(v, out);
+            }
+        }
+        Stmt::TypeAlias(ta) => scan_target_names(&ta.name, out),
+        Stmt::Raise(_) | Stmt::Assert(_) | Stmt::Pass(_) | Stmt::Break(_) | Stmt::Continue(_) => {}
     }
 }
 
-fn is_ident_start(c: char) -> bool {
-    c.is_ascii_alphabetic() || c == '_'
-}
-
-fn is_ident_cont(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_'
-}
-
-fn is_ident(s: &str) -> bool {
-    let mut chars = s.chars();
-    match chars.next() {
-        Some(first) if is_ident_start(first) => chars.all(is_ident_cont),
-        _ => false,
+fn scan_target_names(expr: &Expr, out: &mut HashSet<String>) {
+    match expr {
+        Expr::Name(n) => {
+            out.insert(n.id.to_string());
+        }
+        Expr::Tuple(t) => {
+            for e in &t.elts {
+                scan_target_names(e, out);
+            }
+        }
+        Expr::List(l) => {
+            for e in &l.elts {
+                scan_target_names(e, out);
+            }
+        }
+        Expr::Starred(s) => scan_target_names(&s.value, out),
+        _ => {}
     }
 }
 
-fn is_python_keyword_or_builtin(name: &str) -> bool {
-    matches!(
-        name,
-        "False"
-            | "None"
-            | "True"
-            | "and"
-            | "as"
-            | "assert"
-            | "async"
-            | "await"
-            | "break"
-            | "class"
-            | "continue"
-            | "def"
-            | "del"
-            | "elif"
-            | "else"
-            | "except"
-            | "finally"
-            | "for"
-            | "from"
-            | "global"
-            | "if"
-            | "import"
-            | "in"
-            | "is"
-            | "lambda"
-            | "nonlocal"
-            | "not"
-            | "or"
-            | "pass"
-            | "raise"
-            | "return"
-            | "try"
-            | "while"
-            | "with"
-            | "yield"
-            | "abs"
-            | "all"
-            | "any"
-            | "bin"
-            | "bool"
-            | "bytes"
-            | "chr"
-            | "dict"
-            | "dir"
-            | "divmod"
-            | "enumerate"
-            | "filter"
-            | "float"
-            | "format"
-            | "frozenset"
-            | "getattr"
-            | "hasattr"
-            | "hash"
-            | "hex"
-            | "id"
-            | "input"
-            | "int"
-            | "isinstance"
-            | "issubclass"
-            | "iter"
-            | "len"
-            | "list"
-            | "map"
-            | "max"
-            | "min"
-            | "next"
-            | "object"
-            | "oct"
-            | "open"
-            | "ord"
-            | "pow"
-            | "print"
-            | "range"
-            | "repr"
-            | "reversed"
-            | "round"
-            | "set"
-            | "setattr"
-            | "slice"
-            | "sorted"
-            | "str"
-            | "sum"
-            | "super"
-            | "tuple"
-            | "type"
-            | "vars"
-            | "zip"
-            | "Exception"
-            | "ValueError"
-            | "TypeError"
-            | "KeyError"
-            | "RuntimeError"
-    )
+fn scan_pattern_names(pat: &Pattern, out: &mut HashSet<String>) {
+    match pat {
+        Pattern::MatchAs(a) => {
+            if let Some(p) = &a.pattern {
+                scan_pattern_names(p, out);
+            }
+            if let Some(n) = &a.name {
+                out.insert(n.to_string());
+            }
+        }
+        Pattern::MatchStar(s) => {
+            if let Some(n) = &s.name {
+                out.insert(n.to_string());
+            }
+        }
+        Pattern::MatchSequence(s) => {
+            for p in &s.patterns {
+                scan_pattern_names(p, out);
+            }
+        }
+        Pattern::MatchMapping(m) => {
+            for p in &m.patterns {
+                scan_pattern_names(p, out);
+            }
+            if let Some(r) = &m.rest {
+                out.insert(r.to_string());
+            }
+        }
+        Pattern::MatchClass(c) => {
+            for p in c.patterns.iter().chain(c.kwd_patterns.iter()) {
+                scan_pattern_names(p, out);
+            }
+        }
+        Pattern::MatchOr(o) => {
+            for p in &o.patterns {
+                scan_pattern_names(p, out);
+            }
+        }
+        Pattern::MatchValue(_) | Pattern::MatchSingleton(_) => {}
+    }
+}
+
+fn scan_expr_walrus(expr: &Expr, out: &mut HashSet<String>) {
+    match expr {
+        Expr::NamedExpr(n) => {
+            scan_target_names(&n.target, out);
+            scan_expr_walrus(&n.value, out);
+        }
+        Expr::BoolOp(b) => {
+            for v in &b.values {
+                scan_expr_walrus(v, out);
+            }
+        }
+        Expr::BinOp(b) => {
+            scan_expr_walrus(&b.left, out);
+            scan_expr_walrus(&b.right, out);
+        }
+        Expr::UnaryOp(u) => scan_expr_walrus(&u.operand, out),
+        Expr::IfExp(i) => {
+            scan_expr_walrus(&i.test, out);
+            scan_expr_walrus(&i.body, out);
+            scan_expr_walrus(&i.orelse, out);
+        }
+        Expr::Call(c) => {
+            scan_expr_walrus(&c.func, out);
+            for a in &c.args {
+                scan_expr_walrus(a, out);
+            }
+            for kw in &c.keywords {
+                scan_expr_walrus(&kw.value, out);
+            }
+        }
+        Expr::ListComp(c) => {
+            scan_expr_walrus(&c.elt, out);
+            for g in &c.generators {
+                scan_expr_walrus(&g.iter, out);
+                for f in &g.ifs {
+                    scan_expr_walrus(f, out);
+                }
+            }
+        }
+        Expr::SetComp(c) => {
+            scan_expr_walrus(&c.elt, out);
+            for g in &c.generators {
+                scan_expr_walrus(&g.iter, out);
+                for f in &g.ifs {
+                    scan_expr_walrus(f, out);
+                }
+            }
+        }
+        Expr::DictComp(c) => {
+            scan_expr_walrus(&c.key, out);
+            scan_expr_walrus(&c.value, out);
+            for g in &c.generators {
+                scan_expr_walrus(&g.iter, out);
+                for f in &g.ifs {
+                    scan_expr_walrus(f, out);
+                }
+            }
+        }
+        Expr::GeneratorExp(c) => {
+            scan_expr_walrus(&c.elt, out);
+            for g in &c.generators {
+                scan_expr_walrus(&g.iter, out);
+                for f in &g.ifs {
+                    scan_expr_walrus(f, out);
+                }
+            }
+        }
+        Expr::List(l) => {
+            for e in &l.elts {
+                scan_expr_walrus(e, out);
+            }
+        }
+        Expr::Tuple(t) => {
+            for e in &t.elts {
+                scan_expr_walrus(e, out);
+            }
+        }
+        Expr::Set(s) => {
+            for e in &s.elts {
+                scan_expr_walrus(e, out);
+            }
+        }
+        Expr::Dict(d) => {
+            for k in d.keys.iter().flatten() {
+                scan_expr_walrus(k, out);
+            }
+            for v in &d.values {
+                scan_expr_walrus(v, out);
+            }
+        }
+        Expr::Compare(c) => {
+            scan_expr_walrus(&c.left, out);
+            for comp in &c.comparators {
+                scan_expr_walrus(comp, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Analyze a single Python cell body statically using a full Python 3.12+ AST visitor.
+pub fn analyze_python_cell(code: &str) -> CellAnalysis {
+    let suite = match ast::Suite::parse(code, "<cell>") {
+        Ok(s) => s,
+        Err(err) => {
+            return CellAnalysis {
+                syntax_error: Some(err.error.to_string()),
+                ..CellAnalysis::default()
+            };
+        }
+    };
+
+    let mut analyzer = ScopeAnalyzer::new(code);
+    analyzer.visit_suite(&suite);
+    // Remove module-defined symbols from refs unless explicitly referenced BEFORE assignment
+    // (we already tracked module locals sequentially in `visit_suite`, so `x = x + 1` keeps `x`
+    // in `refs`, while `x = 1; y = x` does not put `x` in `refs`!).
+    CellAnalysis {
+        defs: analyzer.defs,
+        refs: analyzer.refs,
+        imports: analyzer.imports,
+        ui_decls: analyzer.ui_decls,
+        has_sql: analyzer.has_sql,
+        has_markdown: analyzer.has_markdown,
+        syntax_error: None,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dag::CellGraph;
 
     #[test]
-    fn parses_real_marimo_notebook_and_analyzes_scope() {
+    fn parses_real_marimo_notebook_with_multiline_constructs_and_return() {
         let src = r#"
 import marimo
 
-__generated_with = "0.25.2"
-app = marimo.App(app_title="MNIST Explorer")
-
+__generated_with = "0.2.0"
+app = marimo.App(width="medium", app_title="Multiline AST Test")
 
 @app.cell
 def _():
+    from math import (
+        sin,
+        cos,
+    )
     import marimo as mo
-    return (mo,)
-
+    return (
+        cos,
+        mo,
+        sin,
+    )
 
 @app.cell
 def _(mo):
-    slider = mo.ui.slider(1, 20, value=5)
-    _tmp = slider.value * 2
-    return (slider,)
+    s1 = mo.ui.slider(
+        start=1,
+        stop=10,
+        label="First",
+    )
+    return (s1,)
 
+@app.cell
+def _(mo):
+    s2 = mo.ui.slider(
+        start=2,
+        stop=20,
+        label="Second",
+    )
+    return (s2,)
 
-@app.cell(hide_code=True)
-def _(mo, slider):
-    mo.md(f"Selected: {slider.value}")
-    return
+@app.cell
+def _(cos, s1, s2, sin):
+    class Helper:
+        attr = 42
+        def compute(self, x):
+            local_tmp = x + 1
+            return local_tmp
+
+    with open("/dev/null") as fh:
+        _ = fh
+
+    fn = lambda a, b: a + b
+    vals = [sin(c) + cos(i) for c in range(3) for i in range(2)]
+    cfg = {}
+    key = "k"
+    cfg[key] = fn(s1.value, s2.value)
+    width = 6
+    msg = f"{s1.value=} {cfg[key]:>{width}} {s2.value!r}"
+    return (Helper, cfg, fn, key, msg, vals, width)
 "#;
-        let nb = parse_marimo_py(src).expect("should parse valid marimo notebook");
-        assert_eq!(nb.title, "MNIST Explorer");
-        assert_eq!(nb.cells.len(), 3);
-        assert!(nb.cells[0].analysis.defs.contains("mo"));
-        assert!(nb.cells[1].analysis.defs.contains("slider"));
-        assert!(!nb.cells[1].analysis.defs.contains("_tmp"));
-        assert!(nb.cells[1].analysis.refs.contains("mo"));
+
+        let nb = parse_marimo_py(src).expect("parse");
+        assert_eq!(nb.title, "Multiline AST Test");
+        assert!(nb.app_args.contains("width=\"medium\""));
+        assert!(!nb.has_unmodeled_chunks());
+        assert_eq!(nb.cells.len(), 4);
+
+        // Multi-line imports produce real defs, and multi-line return is stripped cleanly.
+        assert!(nb.cells[0].analysis.defs.contains("sin"));
+        assert!(nb.cells[0].analysis.defs.contains("cos"));
+        assert!(!nb.cells[0].code.contains("return ("));
+
+        // Multi-line kwargs (`start=`, `label=`) MUST NOT become global defs!
+        assert_eq!(nb.cells[1].analysis.defs, BTreeSet::from(["s1".to_owned()]));
+        assert_eq!(nb.cells[2].analysis.defs, BTreeSet::from(["s2".to_owned()]));
         assert_eq!(nb.cells[1].analysis.ui_decls.len(), 1);
         assert_eq!(nb.cells[1].analysis.ui_decls[0].kind, "slider");
-        assert!(nb.cells[2].hide_code);
-        assert!(nb.cells[2].analysis.refs.contains("slider"));
-        assert!(nb.cells[2].analysis.has_markdown);
+
+        // Class attributes, method locals, `self`, `fh`, lambda params, comprehension vars, `!r`
+        // MUST NOT leak into defs or refs!
+        let c3 = &nb.cells[3].analysis;
+        assert!(c3.defs.contains("Helper"));
+        assert!(!c3.defs.contains("attr"));
+        assert!(!c3.defs.contains("local_tmp"));
+        assert!(!c3.refs.contains("self"));
+        assert!(!c3.refs.contains("fh"));
+        assert!(!c3.refs.contains("a"));
+        assert!(!c3.refs.contains("b"));
+        assert!(!c3.refs.contains("c"));
+        assert!(!c3.refs.contains("i"));
+        assert!(!c3.refs.contains("r"));
+        assert!(c3.refs.contains("sin"));
+        assert!(c3.refs.contains("cos"));
+        assert!(c3.refs.contains("s1"));
+        assert!(c3.refs.contains("s2"));
+
+        // Full DAG builds cleanly with zero duplicate-def error on `label`!
+        let dag = CellGraph::build(&nb).expect("valid dag");
+        assert_eq!(dag.topo_order()[0], 0);
+        assert_eq!(*dag.topo_order().last().expect("last"), 3);
+    }
+
+    #[test]
+    fn shadowed_builtin_and_subscript_assign_create_real_edges() {
+        let mut nb = Notebook::new("shadow");
+        let c0 = nb.push_cell("filter = 42\nkey = 'a'\ncfg = {}", false);
+        let c1 = nb.push_cell("cfg[key] = filter + 1", false);
+        let dag = CellGraph::build(&nb).expect("dag");
+        assert_eq!(dag.topo_order(), &[c0, c1]);
+        assert!(nb.cells[0].analysis.defs.contains("filter"));
+        assert!(nb.cells[1].analysis.refs.contains("filter"));
+        assert!(nb.cells[1].analysis.refs.contains("cfg"));
+        assert!(nb.cells[1].analysis.refs.contains("key"));
+    }
+
+    #[test]
+    fn preserves_unmodeled_top_level_chunks() {
+        let src = r"
+import marimo
+app = marimo.App()
+
+with app.setup:
+    import math
+
+@app.cell
+def _():
+    x = math.pi
+    return (x,)
+";
+        let nb = parse_marimo_py(src).expect("parse");
+        assert!(nb.has_unmodeled_chunks());
+        assert_eq!(nb.unmodeled_chunks.len(), 1);
     }
 }

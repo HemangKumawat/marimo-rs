@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/HemangKumawat/marimo-rs"
@@ -59,6 +59,10 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal
 axum = { version = "0.8", features = ["ws"] }
 futures-util = "0.3"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+rustpython-parser = "0.4.0"
+sha2 = "0.10"
+base64 = "0.22"
+getrandom = "0.2"
 
 [profile.release]
 lto = true

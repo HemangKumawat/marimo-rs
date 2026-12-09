@@ -137,10 +137,28 @@ pub struct LassoPolygon {
 }
 
 impl LassoPolygon {
-    /// Even-odd ray-casting containment test.
+    /// Even-odd ray-casting containment test with bounding-box fast rejection.
     pub fn contains(&self, px: f64, py: f64) -> bool {
         let n = self.vertices.len();
-        if n < 3 {
+        if n < 3 || !px.is_finite() || !py.is_finite() {
+            return false;
+        }
+        let (mut min_x, mut max_x, mut min_y, mut max_y) = (
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        );
+        for &(x, y) in &self.vertices {
+            if !x.is_finite() || !y.is_finite() {
+                return false;
+            }
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+        }
+        if px < min_x || px > max_x || py < min_y || py > max_y {
             return false;
         }
         let mut inside = false;
@@ -148,8 +166,9 @@ impl LassoPolygon {
         for i in 0..n {
             let (xi, yi) = self.vertices[i];
             let (xj, yj) = self.vertices[j];
-            let intersects = ((yi > py) != (yj > py))
-                && (px < (xj - xi) * (py - yi) / (yj - yi + f64::EPSILON) + xi);
+            // `(yi > py) != (yj > py)` guarantees `yj != yi`, so denominator is strictly non-zero.
+            let intersects =
+                ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi) + xi);
             if intersects {
                 inside = !inside;
             }
@@ -211,33 +230,24 @@ impl EmbeddingScatterState {
         let mut selected_set = BTreeSet::new();
         let mut cluster_counts = BTreeMap::new();
         let mut total_weight = 0.0;
+        let mut unselected_count = 0usize;
 
         for p in &self.points {
-            if let Some(ref clusters) = self.active_clusters
-                && !clusters.contains(&p.cluster)
-            {
-                continue;
-            }
-            if let Some(max_y) = self.max_year
-                && p.year > max_y
-            {
-                continue;
-            }
-            if !q.is_empty()
-                && !p.label.to_lowercase().contains(&q)
-                && !p.cluster_name.to_lowercase().contains(&q)
-                && !p.summary.to_lowercase().contains(&q)
-            {
-                continue;
-            }
-            if let Some(brush) = self.brush
-                && !brush.contains(p.x, p.y)
-            {
-                continue;
-            }
-            if let Some(ref lasso) = self.lasso
-                && !lasso.contains(p.x, p.y)
-            {
+            let keep = p.x.is_finite()
+                && p.y.is_finite()
+                && self
+                    .active_clusters
+                    .as_ref()
+                    .is_none_or(|cs| cs.contains(&p.cluster))
+                && self.max_year.is_none_or(|max_y| p.year <= max_y)
+                && (q.is_empty()
+                    || p.label.to_lowercase().contains(&q)
+                    || p.cluster_name.to_lowercase().contains(&q)
+                    || p.summary.to_lowercase().contains(&q))
+                && self.brush.is_none_or(|b| b.contains(p.x, p.y))
+                && self.lasso.as_ref().is_none_or(|l| l.contains(p.x, p.y));
+            if !keep {
+                unselected_count += 1;
                 continue;
             }
             selected_ids.push(p.id.clone());
@@ -260,7 +270,7 @@ impl EmbeddingScatterState {
         EmbeddingSelection {
             total_count,
             selected_count,
-            unselected_count: total_count - selected_count,
+            unselected_count,
             selected_ids,
             cluster_counts,
             total_weight,

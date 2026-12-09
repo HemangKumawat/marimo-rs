@@ -44,4 +44,11 @@ pub enum MarimoError {
     /// Invalid numeric/embedding input.
     #[error("invalid embedding input: {0}")]
     InvalidEmbedding(String),
+
+    /// Refused to overwrite a notebook containing unmodeled top-level statements (`with app.setup:`, `@app.function`, etc.).
+    #[error("refusing lossy save: notebook contains {count} unmodeled top-level statement(s)")]
+    LossySave {
+        /// Number of preserved top-level raw chunks that cannot be round-tripped safely.
+        count: usize,
+    },
 }

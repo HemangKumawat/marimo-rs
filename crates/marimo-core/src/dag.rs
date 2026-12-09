@@ -164,11 +164,22 @@ impl CellGraph {
         }
 
         if topo_order.len() != cell_ids.len() {
-            let cycle: Vec<usize> = indegree
+            let remaining: BTreeSet<usize> = indegree
                 .into_iter()
                 .filter_map(|(id, deg)| (deg > 0).then_some(id))
                 .collect();
+            let cycle = extract_cycle_witness(&remaining, &children);
+            debug_assert!(verify_cycle_certificate(
+                &collect_edge_pairs(&children),
+                &cycle
+            ));
             return Err(MarimoError::Cycle { cycle });
+        }
+
+        // Runtime certificate verification matching Lean 4 `MarimoRs.ReactiveDag.checkTopo`.
+        let edge_pairs = collect_edge_pairs(&children);
+        if !verify_topo_certificate(&edge_pairs, &topo_order) {
+            return Err(MarimoError::Cycle { cycle: topo_order });
         }
 
         Ok(Self {
@@ -181,6 +192,19 @@ impl CellGraph {
             statuses,
             mode: RuntimeMode::Autorun,
         })
+    }
+
+    /// Return all directed `(from, to)` edges for certificate verification.
+    pub fn edge_pairs(&self) -> Vec<(usize, usize)> {
+        collect_edge_pairs(&self.children)
+    }
+
+    /// Return the global variable names defined by `cell_id`.
+    pub fn defs_of(&self, cell_id: usize) -> Vec<String> {
+        self.cell_defs
+            .get(&cell_id)
+            .map(|s| s.iter().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// Return the deterministic topological execution order of all active cells.
@@ -341,6 +365,107 @@ impl CellGraph {
     }
 }
 
+fn collect_edge_pairs(
+    children: &BTreeMap<usize, BTreeMap<usize, BTreeSet<String>>>,
+) -> Vec<(usize, usize)> {
+    let mut pairs = Vec::new();
+    for (&from, nexts) in children {
+        for &to in nexts.keys() {
+            pairs.push((from, to));
+        }
+    }
+    pairs
+}
+
+/// Executable topological certificate checker (1:1 port of Lean 4 `MarimoRs.ReactiveDag.checkTopo`).
+///
+/// Proved in `proof/ReactiveDag.lean` (`checkTopo_forbids_all_cycles`) to rule out directed cycles
+/// of ALL lengths whenever it returns `true`.
+pub fn verify_topo_certificate(edges: &[(usize, usize)], order: &[usize]) -> bool {
+    let mut pos = BTreeMap::new();
+    for (idx, &node) in order.iter().enumerate() {
+        if pos.insert(node, idx).is_some() {
+            return false; // Duplicate node violates `Nodup`
+        }
+    }
+    edges
+        .iter()
+        .all(|&(u, v)| matches!((pos.get(&u), pos.get(&v)), (Some(&i), Some(&j)) if i < j))
+}
+
+/// Executable cycle witness certificate checker (1:1 port of Lean 4 `MarimoRs.ReactiveDag.checkCycle`).
+///
+/// Proved in `proof/ReactiveDag.lean` (`checkCycle_implies_no_topo`) to refute ANY topological order.
+pub fn verify_cycle_certificate(edges: &[(usize, usize)], path: &[usize]) -> bool {
+    let Some(&head) = path.first() else {
+        return false;
+    };
+    let Some(&last) = path.last() else {
+        return false;
+    };
+    let edge_set: BTreeSet<(usize, usize)> = edges.iter().copied().collect();
+    for win in path.windows(2) {
+        if !edge_set.contains(&(win[0], win[1])) {
+            return false;
+        }
+    }
+    edge_set.contains(&(last, head))
+}
+
+/// Extract an actual simple directed cycle path from the non-zero-indegree subgraph via DFS,
+/// excluding mere downstream descendants of a cycle.
+fn extract_cycle_witness(
+    remaining: &BTreeSet<usize>,
+    children: &BTreeMap<usize, BTreeMap<usize, BTreeSet<String>>>,
+) -> Vec<usize> {
+    fn dfs(
+        u: usize,
+        remaining: &BTreeSet<usize>,
+        children: &BTreeMap<usize, BTreeMap<usize, BTreeSet<String>>>,
+        color: &mut BTreeMap<usize, u8>,
+        stack: &mut Vec<usize>,
+    ) -> Option<Vec<usize>> {
+        color.insert(u, 1);
+        stack.push(u);
+        if let Some(nexts) = children.get(&u) {
+            for &v in nexts.keys() {
+                if !remaining.contains(&v) {
+                    continue;
+                }
+                match color.get(&v).copied().unwrap_or(0) {
+                    1 => {
+                        if let Some(pos) = stack.iter().position(|&x| x == v) {
+                            return Some(stack[pos..].to_vec());
+                        }
+                    }
+                    0 => {
+                        if let Some(found) = dfs(v, remaining, children, color, stack) {
+                            return Some(found);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        stack.pop();
+        color.insert(u, 2);
+        None
+    }
+
+    // 0 = unvisited, 1 = on current DFS stack, 2 = finished
+    let mut color: BTreeMap<usize, u8> = BTreeMap::new();
+    let mut stack: Vec<usize> = Vec::new();
+
+    for &start in remaining {
+        if color.get(&start).copied().unwrap_or(0) == 0
+            && let Some(cycle) = dfs(start, remaining, children, &mut color, &mut stack)
+        {
+            return cycle;
+        }
+    }
+    remaining.iter().copied().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -373,12 +498,19 @@ mod tests {
         ));
 
         let mut cyc = Notebook::new("cycle");
-        cyc.push_cell("a = b + 1", false);
-        cyc.push_cell("b = a + 1", false);
-        assert!(matches!(
-            CellGraph::build(&cyc),
-            Err(MarimoError::Cycle { .. })
-        ));
+        let ca = cyc.push_cell("a = b + 1", false);
+        let cb = cyc.push_cell("b = a + 1", false);
+        let cc = cyc.push_cell("c = b * 2", false); // descendant of cycle, NOT part of cycle!
+        match CellGraph::build(&cyc) {
+            Err(MarimoError::Cycle { cycle }) => {
+                assert!(cycle.contains(&ca) && cycle.contains(&cb));
+                assert!(
+                    !cycle.contains(&cc),
+                    "descendant must not pollute cycle witness"
+                );
+            }
+            other => panic!("expected Cycle error, got {other:?}"),
+        }
     }
 
     #[test]

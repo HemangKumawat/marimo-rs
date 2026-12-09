@@ -8,11 +8,12 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use marimo_core::format::to_topological_script;
 use marimo_core::{
-    BrushRect, CellGraph, EmbeddingPoint, EmbeddingScatterState, Notebook, RuntimeMode,
-    convert_ipynb, parse_marimo_py, project_to_2d, to_marimo_py,
+    BrushRect, CellGraph, EmbeddingPoint, EmbeddingScatterState, MarimoError, Notebook,
+    RuntimeMode, convert_ipynb, parse_marimo_py, project_to_2d, to_marimo_py,
+    verify_cycle_certificate, verify_topo_certificate,
 };
 use marimo_runtime::NotebookSession;
-use marimo_server::{ServerMode, export_standalone_html, serve};
+use marimo_server::{ServerMode, export_standalone_html, generate_session_token, serve_with_token};
 use serde_json::{Value, json};
 
 #[derive(Debug, Parser)]
@@ -141,16 +142,18 @@ async fn run(cli: Cli) -> Result<(), String> {
         Command::Edit { path, host, port } => {
             let mut session = load_session(&path)?;
             let _ = session.run_all();
-            println!("marimo-rs IDE listening at http://{host}:{port}");
-            serve(session, Some(path), &host, port, ServerMode::Edit)
+            let token = generate_session_token();
+            println!("marimo-rs IDE listening at http://{host}:{port}/?token={token}");
+            serve_with_token(session, Some(path), &host, port, ServerMode::Edit, token)
                 .await
                 .map_err(|e| e.to_string())
         }
         Command::Run { path, host, port } => {
             let mut session = load_session(&path)?;
             let _ = session.run_all();
-            println!("marimo-rs App listening at http://{host}:{port}");
-            serve(session, Some(path), &host, port, ServerMode::App)
+            let token = generate_session_token();
+            println!("marimo-rs App (read-only) listening at http://{host}:{port}/?token={token}");
+            serve_with_token(session, Some(path), &host, port, ServerMode::App, token)
                 .await
                 .map_err(|e| e.to_string())
         }
@@ -242,15 +245,16 @@ fn load_session(path: &PathBuf) -> Result<NotebookSession, String> {
 fn run_verify(as_json: bool) -> Result<(), String> {
     let mut checks: Vec<(&str, bool)> = Vec::new();
 
-    // 1. Out-of-order topo determinism
+    // 1. Out-of-order topo determinism + Lean `checkTopo` executable certificate
     let mut nb = Notebook::new("verify");
     let c2 = nb.push_cell("z = y + 1", false);
     let c1 = nb.push_cell("y = x * 2", false);
     let c0 = nb.push_cell("x = 5", false);
     let mut dag = CellGraph::build(&nb).map_err(|e| e.to_string())?;
     checks.push((
-        "topo_order_independent_of_visual_order",
-        dag.topo_order() == [c0, c1, c2],
+        "topo_order_and_certificate_verified",
+        dag.topo_order() == [c0, c1, c2]
+            && verify_topo_certificate(&dag.edge_pairs(), dag.topo_order()),
     ));
 
     // 2. Reactive closure completeness
@@ -280,13 +284,31 @@ fn run_verify(as_json: bool) -> Result<(), String> {
     dup.push_cell("a = 2", false);
     checks.push(("unique_defs_enforced", CellGraph::build(&dup).is_err()));
 
-    // 6. Cycles rejected
+    // 6. Minimal certified cycle witness (excludes downstream descendants)
     let mut cyc = Notebook::new("cyc");
-    cyc.push_cell("a = b", false);
-    cyc.push_cell("b = a", false);
-    checks.push(("cycles_rejected", CellGraph::build(&cyc).is_err()));
+    let ca = cyc.push_cell("a = b", false);
+    let cb = cyc.push_cell("b = a", false);
+    let cc = cyc.push_cell("c = b + 1", false);
+    let cycle_ok = match CellGraph::build(&cyc) {
+        Err(MarimoError::Cycle { cycle }) => {
+            !cycle.contains(&cc)
+                && verify_cycle_certificate(&[(ca, cb), (cb, ca), (cb, cc)], &cycle)
+        }
+        _ => false,
+    };
+    checks.push(("cycle_witness_certified_and_minimal", cycle_ok));
 
-    // 7. Normalized brush drag + partition conservation
+    // 7. Real Python AST parser handles multiline kwargs & multiline imports without false defs
+    let mut ast_nb = Notebook::new("ast");
+    ast_nb.push_cell("from math import (\n    sin,\n    cos,\n)", false);
+    ast_nb.push_cell("s1 = dict(\n    label='A',\n    start=1,\n)", false);
+    ast_nb.push_cell("s2 = dict(\n    label='B',\n    start=2,\n)", false);
+    checks.push((
+        "ast_multiline_scope_sound",
+        CellGraph::build(&ast_nb).is_ok(),
+    ));
+
+    // 8. Normalized brush drag + independent partition conservation
     let b_fwd = BrushRect::from_drag(-1.0, -1.0, 1.0, 1.0);
     let b_rev = BrushRect::from_drag(1.0, 1.0, -1.0, -1.0);
     let scatter = EmbeddingScatterState {
@@ -324,10 +346,11 @@ fn run_verify(as_json: bool) -> Result<(), String> {
         "brush_symmetry_and_partition_conservation",
         b_fwd == b_rev
             && sel.selected_count == 1
+            && sel.unselected_count == 1
             && sel.selected_count + sel.unselected_count == sel.total_count,
     ));
 
-    // 8. Pure-Rust 2D embedding projection finite & bounded
+    // 9. Pure-Rust 2D embedding projection finite & bounded
     let proj = project_to_2d(
         &[
             vec![1.0, 0.0, 0.2],

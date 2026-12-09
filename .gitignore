@@ -1,0 +1,5 @@
+/target
+/proof/.build
+*.swp
+.DS_Store
+/dist

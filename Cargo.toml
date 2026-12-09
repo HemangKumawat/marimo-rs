@@ -1,0 +1,66 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/marimo-core",
+    "crates/marimo-runtime",
+    "crates/marimo-wasm",
+    "crates/marimo-server",
+    "crates/marimo-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/HemangKumawat/marimo-rs"
+rust-version = "1.88"
+authors = ["Hemang Kumawat"]
+keywords = ["marimo", "notebook", "reactive", "dag", "embedding"]
+categories = ["science", "development-tools", "visualization", "wasm"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "allow"
+panic_in_result_fn = "warn"
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+clone_on_ref_ptr = "warn"
+redundant_clone = "warn"
+string_add = "warn"
+wildcard_imports = "warn"
+dbg_macro = "warn"
+todo = "warn"
+cast_possible_truncation = "warn"
+cast_sign_loss = "warn"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+module_inception = "allow"
+enum_glob_use = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+too_many_lines = "allow"
+cast_precision_loss = "allow"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+rusqlite = { version = "0.37", features = ["bundled"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "io-std", "sync", "time", "process"] }
+axum = { version = "0.8", features = ["ws"] }
+futures-util = "0.3"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

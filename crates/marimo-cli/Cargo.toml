@@ -1,0 +1,24 @@
+[package]
+name = "marimo-cli"
+description = "Single-binary CLI and MCP server for marimo-rs reactive notebooks."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "marimo-rs"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+marimo-core = { path = "../marimo-core" }
+marimo-runtime = { path = "../marimo-runtime" }
+marimo-server = { path = "../marimo-server" }
+clap.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true

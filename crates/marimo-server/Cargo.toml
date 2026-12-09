@@ -1,0 +1,21 @@
+[package]
+name = "marimo-server"
+description = "Reactive Axum HTTP + WebSocket notebook IDE, app server, and offline single-file HTML/WASM exporter for marimo-rs."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+marimo-core = { path = "../marimo-core" }
+marimo-runtime = { path = "../marimo-runtime" }
+axum.workspace = true
+tokio.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

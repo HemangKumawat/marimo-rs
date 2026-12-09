@@ -1,0 +1,18 @@
+[package]
+name = "marimo-runtime"
+description = "Reactive notebook execution kernel (native SQLite SQL engine, Python bridge, reactive UI session state) for marimo-rs."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+marimo-core = { path = "../marimo-core" }
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
